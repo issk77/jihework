@@ -356,6 +356,21 @@ def verify_definition_checks(base, path, history):
         report = response.read().decode()
         assert "文档与代码核对" in report and "风险清单" in report and "校验 SQL" in report
         assert "local-only-query" not in report and "确认口径与文档不符" in report
+        assert "原文仅存本机" in report and audit.fingerprint(sql)[:12] in report
+    with closing(sqlite3.connect(history)) as db:
+        assert db.execute("SELECT sql FROM business_sql WHERE run_id=? AND metric='gmv'",
+                          (checked["id"],)).fetchone() == (sql,)
+        assert "local-only-query" not in db.execute("SELECT result FROM runs WHERE id=?", (checked["id"],)).fetchone()[0]
+    fetch(base, "/api/run", payload)
+    revised = sql + " revised"
+    next_run = fetch(base, "/api/run", {**payload, "report_sql": {"gmv": revised}})
+    [change] = next_run["drift"]
+    assert change["baseline_id"] == checked["id"] and change["kind"] == "business_sql"
+    assert (change["before"], change["after"]) == (audit.fingerprint(sql)[:12], audit.fingerprint(revised)[:12])
+    with urlopen(base + "/api/markdown/" + str(next_run["id"]), timeout=10) as response:
+        report = response.read().decode()
+        assert "业务 SQL 已变更" in report and "local-only-query" not in report
+    assert not fetch(base, "/api/run", {**payload, "report_sql": {"gmv": revised}})["drift"]
     rejected = fetch(base, "/api/run", {**payload, "report_sql": {"gmv": "DELETE FROM orders"}})
     assert rejected["metrics"]["gmv"]["sql_checks"]["business"]["error"]
     assert rejected["metrics"]["gmv"]["rows"] == metric["rows"]

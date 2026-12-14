@@ -85,6 +85,10 @@ def get_db(path):
         source_hash TEXT NOT NULL, rule_hash TEXT NOT NULL, engine TEXT NOT NULL, result TEXT NOT NULL
     )""")
     db.execute("CREATE TABLE IF NOT EXISTS dashboard_settings (name TEXT PRIMARY KEY, value TEXT NOT NULL)")
+    db.execute("""CREATE TABLE IF NOT EXISTS business_sql (
+        run_id INTEGER NOT NULL REFERENCES runs(id), metric TEXT NOT NULL, sql TEXT NOT NULL,
+        PRIMARY KEY (run_id, metric)
+    )""")
     db.execute("""CREATE TABLE IF NOT EXISTS human_verdicts (
         run_id INTEGER NOT NULL REFERENCES runs(id), metric TEXT NOT NULL, bucket TEXT NOT NULL,
         verdict TEXT NOT NULL, note TEXT NOT NULL, created TEXT NOT NULL,
@@ -259,7 +263,26 @@ def insert_run(db, result):
     return result["id"]
 
 
-def save_run(path, result, custom=None):
+def business_sql_changes(db, result):
+    # A submitted query can change even when the numerical baseline is unavailable.
+    for metric, details in result["metrics"].items():
+        current = details.get("sql_checks", {}).get("business", {}).get("fingerprint")
+        if not current:
+            continue
+        previous = db.execute("""SELECT id, json_extract(result, ?) AS fingerprint FROM runs
+            WHERE mode=? AND name=? AND fingerprint IS NOT NULL AND
+              (json_extract(result, '$.workbook_key')=? OR
+               (json_extract(result, '$.workbook_key') IS NULL AND source_hash=?))
+            ORDER BY id DESC LIMIT 1""", (f"$.metrics.{metric}.sql_checks.business.fingerprint",
+            result["mode"], result["name"], result.get("workbook_key"), result["source_hash"])).fetchone()
+        if previous and previous["fingerprint"] != current:
+            yield {"metric": metric, "kind": "business_sql", "bucket": "业务 SQL 已变更",
+                   "baseline_id": previous["id"], "before": previous["fingerprint"], "after": current,
+                   "before_delta": None, "after_delta": None,
+                   "reason": "业务 SQL 已变更，仅表示查询文本发生变化。原文仅存本机。"}
+
+
+def save_run(path, result, custom=None, *, report_sql=None):
     baseline_mode = "simulation_base" if result["mode"] == "simulation_changed" else result["mode"]
     with closing(get_db(path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
@@ -271,12 +294,15 @@ def save_run(path, result, custom=None):
         else:
             previous = historical_baseline(db, result, baseline_mode)
         result["drift"] = detect_drift(previous, result, explicit=custom is not None)
+        result["drift"].extend(business_sql_changes(db, result))
         result["uncompared"] = [
             metric for metric in result["rules"]
             if metric in result.get("uncompared_groups", {}) or not result["metrics"][metric].get("rows")
             or not previous["metrics"].get(metric, {}).get("rows")
         ]
         insert_run(db, result)
+        db.executemany("INSERT INTO business_sql (run_id, metric, sql) VALUES (?, ?, ?)",
+                       [(result["id"], metric, sql) for metric, sql in (report_sql or {}).items()])
         attach_verdicts(db, result)
     return result
 
@@ -464,7 +490,8 @@ class Dashboard(BaseHTTPRequestHandler):
                                      report_sql=payload.get("report_sql"))
             reference = audit.run_audit(baseline, payload["rules"], "custom_base", reference=result,
                                         top_n=top_n) if baseline else None
-            self.send_json(save_run(self.server.history_path, result, custom=reference))
+            self.send_json(save_run(self.server.history_path, result, custom=reference,
+                                    report_sql=payload.get("report_sql")))
         except (ValueError, TypeError, OSError, BadZipFile, InvalidFileException) as error:
             self.send_json({"error": str(error)}, 400)
         except sqlite3.Error as error:

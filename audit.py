@@ -777,7 +777,9 @@ def check_sql(db, sql, expected, precision, actual=None, duplicates=()):
     try:
         output = query(db, sql)
     except (sqlite3.Error, ValueError) as error:
-        return {**result, "error": str(error)}, None
+        # SQLite diagnostics may quote the submitted query.
+        message = str(error) if actual is None else "请检查业务 SQL 语法、沙箱限制与返回列。"
+        return {**result, "error": message}, None
     if not output or not expected:
         return {**result, "error": "查询或重算没有返回分组，无法判定一致性。"}, None
     known = set(expected) | set(actual or {})
@@ -921,7 +923,8 @@ def run_audit(workbook, rules, mode, sql_generator=None, reference=None, *, top_
             add_drilldowns(db, metric, rule, workbook["months"], results[metric], detail_trials, top_n, budget)
     for metric, rule in rules.items():
         if metric in report_sql and "blocked" in results[metric]:
-            results[metric]["sql_checks"] = {"business": {"error": "该指标未完成重算，未执行报表 SQL。"}}
+            results[metric]["sql_checks"] = {"business": {"fingerprint": fingerprint(report_sql[metric])[:12],
+                                                         "error": "该指标未完成重算，未执行报表 SQL。"}}
         if isinstance(rule, dict):
             results[metric]["document_issues"] = definition_checks.review(
                 metric, results[metric]["evidence"], DEFINITIONS[metric], rule)

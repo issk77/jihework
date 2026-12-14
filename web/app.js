@@ -706,7 +706,8 @@ function reviewOverview(result, rows) {
     const codeResult = code?.error ? "未完成" : !code ? "未提供" :
       code.rule.different ? "与口径有差异" : code.report.different ? "与报表有差异" : "结果一致";
     return cells([labels[metric], groups.length ? failures.length + " / " + groups.length : "未完成",
-      value ? value.bucket + " · " + value.difference : "—", codeResult]);
+      value ? value.bucket + " · " + value.difference : "—", codeResult +
+        (code?.fingerprint ? " · 指纹 " + code.fingerprint + "（原文仅存本机）" : "")]);
   });
   const examples = chosen.flatMap((key) => (result.metrics[key].sql_checks?.business?.examples || [])
     .map((sample) => cells([labels[key], sample.bucket, sample.reported, sample.sql, sample.expected,
@@ -735,7 +736,7 @@ function showReport(result) {
     Object.values(value.sql_checks || {}).filter((item) => item.rule?.different).length, 0);
   const issues = metrics.flatMap((value) => value.rows || []).filter((row) => !["通过", "数值偏差"].includes(row.status)).length;
   const partial = result.uncompared.length > 0;
-  const driftCount = !result.baseline ? "无可比基线" :
+  const driftCount = !result.baseline && !result.drift.length ? "无可比基线" :
     partial && !result.drift.length ? "未完全比较" : result.drift.length;
   const stats = [[important, "重要偏差"], [notices, "提示"], [conflicts, "口径与代码差异"],
     [issues, "分组与格式问题"], [driftCount, partial && result.baseline ? "漂移（部分分组）" : "漂移"]];
@@ -743,7 +744,7 @@ function showReport(result) {
     (result.baseline_name ? " · " + result.baseline_name : "") :
     result.mode === "custom_base" ? "作为自选基线保存" : "无可比基线";
   const drift = result.drift.length
-    ? table(["指标", "分组", "基线编号", "基线状态", "当前状态", "基线重算值", "当前重算值", "基线报表值", "当前报表值", "基线差值", "当前差值"],
+    ? table(["指标", "分组或变更", "基线编号", "基线状态或指纹", "当前状态或指纹", "基线重算值", "当前重算值", "基线报表值", "当前报表值", "基线差值", "当前差值"],
       result.drift.map((row) => cells([labels[row.metric], row.bucket, row.baseline_id ?? result.baseline,
         row.before, row.after, row.before_expected, row.after_expected,
         row.before_reported, row.after_reported, row.before_delta, row.after_delta])))
@@ -965,7 +966,7 @@ $("#run").addEventListener("click", async () => {
       mode: $("#mode").value, rules, baseline_path: baselinePath, top_n: $("#top-n").valueAsNumber};
     if (payload.mode === "excel") {
       payload.report_sql = Object.fromEntries([...document.querySelectorAll("[data-business]")]
-        .filter((input) => input.value.trim()).map((input) => [input.dataset.business, input.value.trim()]));
+        .filter((input) => input.value.trim()).map((input) => [input.dataset.business, input.value]));
       const missing = Object.keys(payload.report_sql).filter((key) => !rules[key]);
       if (missing.length) throw new Error("请先勾选已填写 SQL 的指标，或清空对应查询。涉及 " + missing.map(k => labels[k]).join("、"));
     }

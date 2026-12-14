@@ -141,8 +141,10 @@ def render(run, review=None):
             lines.append(f'- {clean(name)} · {clean(doc["cell"])} · {clean(doc["text"])}')
         lines.append("")
         business = metric.get("sql_checks", {}).get("business", {})
+        if business.get("fingerprint"):
+            lines.extend([f'业务 SQL 指纹 {clean(business["fingerprint"])} · 原文仅存本机', ""])
         if business.get("examples"):
-            lines.extend([f'业务 SQL 差异样例 · 查询指纹 {business["fingerprint"]}', ""])
+            lines.extend(["业务 SQL 差异样例", ""])
             table(["分组", "Excel", "业务 SQL", "确认口径重算", "SQL 对口径", "SQL 对报表"],
                   [(s["bucket"], s["reported"], s["sql"], s["expected"], s["rule_check"], s["report_check"])
                    for s in business["examples"]])

@@ -55,7 +55,7 @@
       <div class="section-title"><div><h2>确认口径</h2><p id="rules-note">核对原文，勾选本次运行的指标。</p></div></div>
       <div id="rule-list" class="rule-list"></div>
       <details id="business-panel"><summary>核验业务报表 SQL（可选）</summary>
-        <p>粘贴已适配下方表结构的只读 SQLite 查询，每个分组一行，返回 bucket、value 两列。月份用 YYYY-MM。查询仅在本机执行，历史保留结果摘要、指纹及最多 20 组差异样例。</p>
+        <p>粘贴已适配下方表结构的只读 SQLite 查询，每个分组一行，返回 bucket、value 两列。月份用 YYYY-MM。原文仅存本机 SQLite，请勿粘贴密钥。报告保留指纹及最多 20 组差异样例。</p>
         <details><summary>可查询的表和字段</summary><pre id="sql-schema"></pre></details>
         <div id="business-inputs"></div>
       </details>
