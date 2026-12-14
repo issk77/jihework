@@ -47,7 +47,7 @@ APP_BUILD = audit.fingerprint([
 LABELS = {key: values[0] for key, values in audit.METRICS.items()}
 DISPLAY = [{"key": key, **{field: spec[field] for field in ("label", "precision", "next_check", "rule_fields")}}
            for key, spec in audit.DEFINITIONS.items()]
-VERDICTS = ("已确认原因", "误报", "待查", "已修复")
+VERDICTS = agent_review.VERDICTS
 
 
 def instance_id(history_path):

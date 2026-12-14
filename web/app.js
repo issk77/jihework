@@ -611,7 +611,8 @@ function bindAgent(id) {
     } else if (state.status === "done") {
       output.innerHTML = '<p>复核来源 · ' + esc(state.source) + '</p>' +
         state.items.map((item) => '<article class="agent-result"><strong>' + esc(labels[item.metric]) +
-        '</strong><p>' + esc(item.assessment) + '</p><p>优先核对 · ' + esc(item.next_check) +
+        '</strong>' + (item.confidence ? ' · 置信度' + esc(item.confidence) : '') +
+        '<p>' + esc(item.assessment) + '</p><p>优先核对 · ' + esc(item.next_check) +
         '</p><small>看板证据 · ' + esc(item.evidence_ids.map((id) =>
           state.evidence_states?.[id] ? id + "（" + state.evidence_states[id] + "）" : id).join("、")) + '</small></article>').join("");
     } else if (state.status === "failed") {

@@ -108,4 +108,6 @@ python -B server.py
 
 可用 `METRIC_AUDIT_DEFAULT_AGENT` 设置看板默认选项，取值为 `codex`、`workbuddy`、`command`、`bridge` 或 `openai`。使用带认证的 Codex App Server 时，将该服务的令牌放到 `METRIC_AUDIT_CODEX_REMOTE_TOKEN` 环境变量。
 
-复核任务使用偏差汇总、分组计数和对应证据。SQLite 执行重算及候选规则试算。Agent 归纳证据、给出优先核对项，使用的推理位置由所选 Agent 决定。
+复核任务包含每个指标按绝对差额排序的前 20 个重要或阻断分组、异常总数、提示数量、本次人工判定计数及证据摘要。没有差额的阻断分组排在数值之后。提示分组不参与归因。业务 SQL 原文、下钻明细、判定备注不进入任务。
+
+工作台按最弱引用计算置信度。已确认为高，可复现和源表证据为中，排查线索和待定位为低。引用未全部确认时不能使用确定性断言。

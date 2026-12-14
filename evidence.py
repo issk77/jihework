@@ -11,7 +11,7 @@ def collect(run):
                          "buckets": sorted(set(buckets)), "note": note, "sql": sql})
 
     for metric in METRICS:
-        result = run["metrics"][metric]
+        result = run["metrics"].get(metric, {})
         rows = result.get("rows", [])
         wrong = [row["bucket"] for row in rows if row["status"] == "数值偏差"]
         for index, conflict in enumerate(result.get("conflict", []), 1):

@@ -274,7 +274,11 @@ def verify_verdicts(base, payload, actual, history):
             raise AssertionError("Invalid verdict accepted")
     annotated = fetch(base, f"/api/history/{run_id}")
     assert annotated["metrics"]["orders"]["rows"][0]["judgment"] == saved
-    assert agent_review.task(annotated) == agent_review.task(actual)
+    before, after = agent_review.task(actual), agent_review.task(annotated)
+    assert before.pop("task_id") != after.pop("task_id")
+    assert saved["note"] not in audit.encode(after)
+    before["metrics"]["orders"]["verdict_counts"]["已确认原因"] += 1
+    assert before == after
     again = fetch(base, "/api/run", {**payload, "mode": "excel"})
     row = again["metrics"]["orders"]["rows"][0]
     assert row["previous_judgment"] == saved and "judgment" not in row
@@ -346,6 +350,8 @@ def verify_definition_checks(base, path, history):
     assert len(samples) == 6 and all(s["sql"] != s["expected"] for s in samples)
     assert "local-only-query" not in audit.encode(checked)
     assert "local-only-query" not in audit.encode(agent_review.task(checked))
+    evidence = {item["id"] for item in agent_review.task(checked)["evidence"]}
+    assert {"gmv-document-include_shipping", "gmv-sql-business"} <= evidence
     with urlopen(base + "/api/markdown/" + str(checked["id"]), timeout=10) as response:
         report = response.read().decode()
         assert "文档与代码核对" in report and "风险清单" in report and "校验 SQL" in report
@@ -369,6 +375,39 @@ def verify_definition_checks(base, path, history):
         other_path = {**workbook, "path": str(Path(folder) / workbook["name"])}
         isolated = save_run(history, audit.run_audit(other_path, {"gmv": rule}, "excel"))
         assert isolated["baseline"] is None and not isolated["rule_changes"]
+
+
+def verify_agent_scope(actual, changed):
+    task = agent_review.task(actual)
+    examples = task["metrics"]["gmv"]["example_deltas"]
+    assert set(examples[0]) == {"bucket", "reported", "expected", "difference", "status", "severity"}
+    assert examples[0]["bucket"] == "2026-05"
+    assert task["metrics"]["units"]["anomalies"] == 11
+    assert sum(r["severity"] == "阻断" for r in task["metrics"]["units"]["example_deltas"]) == 3
+    legacy = json.loads(audit.encode(actual))
+    for row in legacy["metrics"]["gmv"]["rows"]:
+        row.pop("severity")
+    assert agent_review.task(legacy)["metrics"]["gmv"]["example_deltas"] == examples
+    for row in legacy["metrics"]["gmv"]["rows"]:
+        row["severity"] = "提示"
+    hints = agent_review.task(legacy)
+    assert hints["metrics"]["gmv"]["hint_count"] == 6 and not hints["metrics"]["gmv"]["example_deltas"]
+    confirmed = agent_review.task(changed)
+    def validate(payload, keys, **extra):
+        item = {"metric": "gmv", "assessment": "已核实运费处理不同", "next_check": "核对运费",
+                "evidence_ids": keys, **extra}
+        reply = {"run_id": payload["run_id"], "task_id": payload["task_id"], "items": [item]}
+        return agent_review.validate(reply, payload)["items"][0]
+    assert validate(confirmed, ["gmv-rule-1"])["confidence"] == "高"
+    weak = next(e["id"] for e in confirmed["evidence"] if e["metric"] == "gmv" and e["state"] != "已确认")
+    assert validate(confirmed, ["gmv-rule-1", weak], assessment="可能是运费差异")["confidence"] == "低"
+    for p, refs, extra in [(confirmed, ["gmv-rule-1", weak], {}), (confirmed, ["gmv-rule-1"], {"confidence": "高"}),
+                           (hints, [weak], {"assessment": "需要排查"})]:
+        try:
+            validate(p, refs, **extra)
+        except ValueError:
+            continue
+        raise AssertionError("Invalid agent item accepted")
 
 
 def verify(path, history):
@@ -423,6 +462,7 @@ def verify(path, history):
             verify_verdicts(base, payload, actual, history)
             verify_drift(path, history)
             verify_definition_checks(base, path, history)
+            verify_agent_scope(actual, changed)
         finally:
             server.shutdown()
             thread.join()
