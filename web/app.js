@@ -150,6 +150,25 @@ $("#whole-preview").onclick = async () => {
   } catch (error) { if (version === previewVersion) status.textContent = error.message; }
 };
 
+function renderCloudAnswer(reply) {
+  const findings = reply.findings || [];
+  const actions = reply.actions || [];
+  const summary = reply.analysis.trim();
+  // A provider may still return a long plain-text answer. Only split at a sentence boundary.
+  const first = summary.length > 150 && summary.match(/^.{1,140}?[。！？\n]/u);
+  const lead = first ? first[0].trim() : summary;
+  const rest = first ? summary.slice(first[0].length).trim() : "";
+  $("#whole-answer").innerHTML =
+    '<header><h3>核心结论</h3><div class="analysis-lead">' + esc(lead) + '</div></header>' +
+    (rest ? '<details class="analysis-more"><summary>展开其余分析</summary><div>' + esc(rest) + '</div></details>' : "") +
+    (findings.length ? '<section class="analysis-findings"><h4>关键发现</h4><ol>' +
+      findings.map(item => '<li><strong>' + esc(item.point) + '</strong>' +
+        (item.evidence ? '<div>' + esc(item.evidence) + '</div>' : "") + '</li>').join("") + '</ol></section>' : "") +
+    (actions.length ? '<section class="analysis-actions"><h4>建议先做</h4><ul>' +
+      actions.map(action => '<li>' + esc(action) + '</li>').join("") + '</ul></section>' : "") +
+    (reply.limitation ? '<div class="analysis-limit"><strong>仍需核实</strong>　' + esc(reply.limitation) + '</div>' : "");
+}
+
 $("#whole-send").onclick = async () => {
   if (!previewTicket || !cloudConfig || !$("#whole-agree").checked) return;
   const payload = {path: imported.path, question: $("#whole-question").value, cloud: cloudConfig,
@@ -165,10 +184,11 @@ $("#whole-send").onclick = async () => {
   try {
     const reply = await api("/api/cloud/analyze", payload);
     if (imported.path !== payload.path) return;
-    $("#whole-source").textContent = source + " · " + payload.question;
-    $("#whole-answer").textContent = reply.analysis;
+    $("#whole-source").textContent = payload.question + "\n" + source + " · " + reply.calls + " 次请求 · 结果仅在本页显示";
+    $("#whole-context").open = false;
+    renderCloudAnswer(reply);
     $("#whole-result").hidden = false;
-    status.textContent = "已完成 " + reply.calls + " 次请求。分批结果由模型汇总，跨批去重和精确金额请在本机复核。";
+    status.textContent = reply.calls > 1 ? "分批分析已完成。跨批去重和精确金额请在本机复核。" : "分析已完成。";
   } catch (error) { status.textContent = error.message; }
   finally { controls.forEach(control => { control.disabled = false; }); }
 };
@@ -734,7 +754,7 @@ function agentPanel() {
     '<p id="agent-destination" class="agent-status"></p><div id="cloud-config" class="cloud-config" hidden>' +
     '<p id="agent-target"></p><button type="button" id="agent-settings">设置或切换云端模型</button></div>' +
     '<div id="agent-prior"></div><div id="agent-output" class="agent-status" aria-live="polite"></div>' +
-    '<details><summary>手动传递任务</summary><button type="button" id="agent-task">下载复核任务</button>' +
+    '<details id="agent-transfer"><summary>手动传递任务</summary><button type="button" id="agent-task">下载复核任务</button>' +
     '<label for="agent-json">将 Agent 的 JSON 结果粘贴到这里</label>' +
     '<textarea id="agent-json" spellcheck="false"></textarea><button type="button" id="agent-import">整合到当前报告</button>' +
     '<p id="agent-error" class="form-error" role="alert"></p></details></details>';
@@ -779,10 +799,11 @@ function bindAgent(id) {
       output.innerHTML = '<p>复核来源 · ' + esc(state.source) + '</p>' +
         state.items.map((item, index) => '<article class="agent-result" data-index="' + index +
         '" data-rejected="' + (item.review?.decision === "驳回") + '"><strong>' + esc(labels[item.metric]) +
-        '</strong>' + (item.confidence ? ' · 置信度' + esc(item.confidence) : '') +
-        '<p>' + esc(item.assessment) + '</p><p>优先核对 · ' + esc(item.next_check) +
-        '</p><small>看板证据 · ' + esc(item.evidence_ids.map((id) =>
-          state.evidence_states?.[id] ? id + "（" + state.evidence_states[id] + "）" : id).join("、")) + '</small>' +
+        '</strong>' + (item.confidence ? ' <span class="agent-confidence">置信度　' + esc(item.confidence) + '</span>' : '') +
+        '<p class="agent-assessment">' + esc(item.assessment) + '</p><p><strong>优先核对</strong>　' + esc(item.next_check) +
+        '</p><details class="agent-evidence"><summary>查看证据（' + item.evidence_ids.length + '）</summary><ul>' +
+        item.evidence_ids.map(key => '<li>' + esc(key) +
+          (state.evidence_states?.[key] ? " · " + esc(state.evidence_states[key]) : "") + '</li>').join("") + '</ul></details>' +
         (item.review ? '<p><strong>' + (item.review.decision === "驳回" ? "已驳回" :
           "人工复核后 · " + esc(item.review.decision)) + "</strong> " + esc(item.review.final_assessment) + "</p>" : "") +
         '<div class="decision-editor"><label hidden>修改后的结论<textarea rows="3" maxlength="1000"></textarea></label>' +
@@ -991,7 +1012,7 @@ async function downloadReport() {
     agent.querySelector(".agent-actions").remove();
     agent.querySelector("#agent-destination").remove();
     agent.querySelector("#cloud-config").remove();
-    agent.querySelector("details").remove();
+    agent.querySelector("#agent-transfer").remove();
     agent.open = true;
   } else {
     agent.remove();

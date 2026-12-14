@@ -36,10 +36,25 @@ nav { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; font-size:
 #cloud-form p, #whole-book p { font-size: .88rem; overflow-wrap: anywhere; }
 #whole-book summary { color: var(--green-dark); font-weight: 700; }
 #whole-question { font: inherit; border: 1px solid #c7d6ce; border-radius: 7px; padding: 10px; width: 100%; resize: vertical; }
-#whole-confirm, #whole-result { padding: 14px; border-radius: 8px; margin-top: 14px; background: var(--pale); }
-#whole-confirm { background: #fff8eb; }
-#whole-manifest strong, #whole-answer { overflow-wrap: anywhere; white-space: pre-wrap; }
-#whole-answer { line-height: 1.7; margin-top: 10px; }
+#whole-confirm { padding: 14px; border-radius: 8px; margin-top: 14px; background: #fff8eb; }
+#whole-manifest strong, #whole-source, .analysis-lead, .analysis-more div { overflow-wrap: anywhere; white-space: pre-wrap; }
+#whole-result { border: 1px solid var(--line); border-radius: 10px; margin-top: 14px; overflow: hidden; }
+#whole-answer { display: grid; grid-template-columns: minmax(0, 3fr) minmax(0, 2fr); line-height: 1.65; overflow-wrap: anywhere; }
+#whole-answer > * { grid-column: 1 / -1; padding: 16px 20px; }
+#whole-answer header { background: var(--pale); }
+#whole-answer h3, #whole-answer h4 { color: var(--green-dark); font-size: .88rem; margin-bottom: 6px; }
+.analysis-lead { font-size: 1.1rem; font-weight: 650; color: #153e32; }
+#whole-answer .analysis-findings:has(+ .analysis-actions) { grid-column: 1; }
+#whole-answer .analysis-findings + .analysis-actions { grid-column: 2; border-left: 1px solid var(--line); }
+#whole-answer ol, #whole-answer ul, .agent-evidence ul { padding-left: 1.35em; margin: 0; }
+#whole-answer li { padding-left: 4px; font-size: .94rem; }
+#whole-answer li::marker { color: var(--green); font-weight: 700; }
+#whole-answer li + li { margin-top: 10px; }
+.analysis-findings li div, .analysis-more div { color: var(--muted); font-size: .87rem; }
+.analysis-limit { background: #fff8eb; color: #704917; font-size: .88rem; }
+#whole-context { margin: 0; padding: 10px 20px; border-top: 1px solid var(--line); }
+#whole-book #whole-context summary, .agent-evidence summary { color: var(--muted); font-size: .82rem; font-weight: 400; }
+#whole-book #whole-status:empty { margin: 0; }
 #whole-book .section-title { flex-wrap: wrap; gap: 6px; }
 #cloud-clear { margin-right: auto; }
 #cloud-form .actions { flex-wrap: wrap; gap: 8px; }
@@ -169,8 +184,11 @@ td.number { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .profile-stats { margin: 10px 0; }
 #workbook-profile { padding: 10px 0; border-top: 1px solid var(--line); }
 @media (max-width: 520px) { .profile-controls { grid-template-columns: 1fr 1fr; } }
-.agent-result { border-left: 2px solid var(--line); padding: 3px 0 3px 11px; margin: 9px 0; }
-.agent-result small { color: var(--muted); }
+.agent-result { border: 1px solid var(--line); border-radius: 9px; padding: 15px; margin: 12px 0; overflow-wrap: anywhere; }
+.agent-result p { margin-top: 6px; font-size: .91rem; }
+.agent-result .agent-assessment { color: var(--ink); font-size: 1rem; }
+.agent-confidence { display: inline-block; color: var(--green-dark); background: var(--pale); border-radius: 5px; padding: 3px 8px; font-size: .78rem; margin-left: 6px; }
+.agent-evidence ul { margin-top: 6px; color: var(--muted); font-size: .82rem; }
 .decision-editor { display: grid; gap: 8px; max-width: 680px; margin-top: 10px; }
 .decision-editor textarea { padding: 8px; font: inherit; resize: vertical; }
 .agent-result[data-rejected="true"] { border-color: var(--red); }
@@ -185,6 +203,11 @@ td.number { white-space: nowrap; font-variant-numeric: tabular-nums; }
 .issue { color: var(--red); }
 .fine { color: var(--green); }
 pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 11px; background: #f2f7f4; border: 1px solid var(--line); border-radius: 8px; font-size: .82rem; }
+@media (max-width: 720px) {
+  #whole-answer { display: block; }
+  #whole-answer > *, #whole-context { padding: 12px 14px; }
+  #whole-answer .analysis-findings + .analysis-actions { border-left: 0; border-top: 1px solid var(--line); }
+}
 @media (max-width: 600px) {
   .workflow { grid-template-columns: 1fr; }
   .workflow article { padding: 14px 18px; }

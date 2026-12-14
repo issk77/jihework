@@ -210,6 +210,17 @@ def verify_deepseek(base, history):
 
 def verify_cloud_workbook(base, path, history):
     import cloud_workbook
+    structured = {"analysis": " 需要检查去重。 ",
+                  "findings": [{"point": p, "evidence": "订单主表"} for p in ("重复", "重复", "空值", "取消", "退款")],
+                  "actions": ["核对主键", "核对主键", "检查关联", "检查状态"], "limitation": "需跨批复核"}
+    with patch("agent_adapters.run_adapter", return_value=structured) as respond_once:
+        brief = cloud_workbook.analyze(None, "核对订单", [[]])
+        assert brief["analysis"] == "需要检查去重。" and brief["calls"] == 1
+        assert len(brief["findings"]) == 3 and brief["findings"][0]["evidence"] == "订单主表"
+        assert brief["actions"] == ["核对主键", "检查关联"] and brief["limitation"] == "需跨批复核"
+        assert cloud_workbook.FINAL_FORMAT in respond_once.call_args.args[2]
+    fallback = cloud_workbook.final_answer({"analysis": "仅返回正文", "findings": [None], "actions": "正文"}, 1)
+    assert fallback["analysis"] == "仅返回正文" and not fallback["actions"] and not fallback["findings"]
     settings = {"url": "https://api.openai.com/v1", "model": "gpt-5.4-mini", "api_key": "test-key-ephemeral"}
     query = {"path": str(path), "question": "核对各表的分组", "cloud": settings}
     client = Mock()
@@ -223,6 +234,7 @@ def verify_cloud_workbook(base, path, history):
         assert data["model"] == settings["model"]
         assert "thinking" not in data and "max_tokens" not in data
         sent.append(json.loads(data["messages"][1]["content"]))
+        assert (cloud_workbook.FINAL_FORMAT in data["messages"][0]["content"]) == ("summaries" in sent[-1])
         result = {"analysis": "完成核对"}
         return BytesIO(audit.encode({"choices": [{"message": {"content": audit.encode(result)}}]}).encode())
 

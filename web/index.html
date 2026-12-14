@@ -84,7 +84,10 @@
         <button class="primary" id="whole-send" type="button" disabled>确认发送并分析</button>
       </div>
       <p id="whole-status" role="status"></p>
-      <div id="whole-result" hidden><h3>云端分析结果 · 仅当前页面</h3><p id="whole-source"></p><div id="whole-answer"></div></div>
+      <section id="whole-result" aria-label="云端分析结果" hidden>
+        <div id="whole-answer"></div>
+        <details id="whole-context"><summary>查看问题和模型信息</summary><p id="whole-source"></p></details>
+      </section>
     </details>
     <section class="panel" id="rules-section" hidden>
       <div class="section-title"><div><h2>确认口径</h2><p id="rules-note">核对原文，勾选本次运行的指标。</p></div></div>
