@@ -39,6 +39,8 @@ def findings(run):
         if not result.get("rows"):
             add(metric, "未完成", "没有可比较的分组，请检查期间和过滤条件。")
         for issue in result.get("document_issues", []):
+            if issue.get("state") == "未识别":
+                continue  # Listed together with the effective values in the field table.
             key = issue.get("field")
             message = issue["message"]
             if key:
@@ -98,8 +100,19 @@ def render(run, review=None):
         lines.extend(["## Agent 结论", ""])
         table(["指标", "人工复核后"], [(label[key], text) for key, text in accepted.items()])
     lines.extend(["## 文档与代码核对", ""])
+    fields = [(label[key], audit.FIELDS[field]["label"], item["state"],
+               display(field, run["rules"][key].get(field)),
+               (item["cell"] + "「" + item["quote"] + "」") if item.get("cell") else
+               ("文档未明确" if item["has_document"] else "缺少本指标原文") +
+               ("，当前与本地默认值一致" if item.get("matches_default") else "，请核实本次取值"))
+              for key, metric in metrics for field, item in metric.get("document_fields", {}).items()]
+    if fields:
+        lines.extend(["### 文档核对", ""])
+        table(["指标", "字段", "解析状态", "本次取值", "原文依据或待核实项"],
+              sorted(fields, key=lambda row: row[2] != "未识别"))
     checks = findings(run)
     if checks:
+        lines.extend(["### 差异与 SQL 核验", ""])
         table(["指标", "检查项", "结果与下一步"], [(label[i["metric"]], i["category"], i["message"]) for i in checks])
     if run["mode"] == "excel":
         missing = [label[k] for k, m in metrics if "business" not in m.get("sql_checks", {})]

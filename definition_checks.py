@@ -2,6 +2,8 @@
 
 import re
 
+from metric_registry import DEFINITIONS
+
 
 def supplement(workbook, text, definitions):
     if not isinstance(text, str) or len(text) > 16000:
@@ -83,11 +85,17 @@ def extract(metric, proof, document):
                 match = re.search(r"以[^。]{0,12}?(商品表|明细表).{0,12}为准", phrase)
                 if match:
                     record("category_source", "products" if match[1] == "商品表" else "items", source, phrase)
+    for key in DEFINITIONS[metric]["rule_fields"]:
+        if key in fields:
+            fields[key]["state"] = "文档冲突" if fields[key]["value"] is None else "已识别"
+        else:
+            fields[key] = {"state": "未识别", "value": None, "has_document": document in proof}
     return fields
 
 
-def review(metric, proof, spec, rule):
-    fields = extract(metric, proof, spec["document"])
+def review(metric, proof, spec, rule, fields=None):
+    if fields is None:
+        fields = extract(metric, proof, spec["document"])
     issues = []
     if spec["document"] not in proof:
         issues.append({"message": "缺少本指标的口径原文，请核实确认依据。"})
@@ -95,9 +103,11 @@ def review(metric, proof, spec, rule):
         value = rule.get(key)
         if isinstance(value, list) and all(isinstance(v, str) for v in value):
             value = sorted(set(value))
-        if item["value"] is None or item["value"] != value:
+        if item["state"] == "未识别":
+            if item["has_document"]:
+                issues.append({**item, "field": key, "confirmed": value,
+                               "message": "文档未明确该字段，请核对当前取值。"})
+        elif item["value"] is None or item["value"] != value:
             issues.append({**item, "field": key, "confirmed": value,
                            "message": "文档存在多种说法" if item["value"] is None else "确认口径与文档不符"})
-    if metric == "gmv" and rule.get("refund_cutoff") != "none" and "refund_cutoff" not in fields:
-        issues.append({"message": "文档未明确退款截止日，请核实月末或快照口径。"})
     return issues

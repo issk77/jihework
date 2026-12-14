@@ -40,7 +40,7 @@ STATIC = {route: ((ROOT / "web" / file).read_bytes(), kind)
 APP_BUILD = audit.fingerprint([
     *(body.hex() for body, _ in STATIC.values()),
     *((ROOT / file).read_bytes().hex() for file in (
-        "server.py", "audit.py", "metrics.json", "definition_checks.py", "report_md.py", "workbook_layout.py", "agent_review.py",
+        "server.py", "audit.py", "metrics.json", "metric_registry.py", "definition_checks.py", "report_md.py", "workbook_layout.py", "agent_review.py",
         "agent_adapters.py", "evidence.py", "excel_export.py", "model.py", "workbook_reader.py", "workbook_profile.py",
     )),
 ])

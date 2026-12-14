@@ -6,19 +6,16 @@ from decimal import Decimal, ROUND_HALF_UP
 from hashlib import sha256
 import json
 from math import isclose
-from pathlib import Path
 import re
 import sqlite3
 
 from openpyxl.utils import get_column_letter
 import definition_checks
+from metric_registry import REGISTRY_FILE, REGISTRY, DEFINITIONS
 import workbook_layout as layout
 from workbook_reader import excel_path, open_workbook
 
 
-REGISTRY_FILE = Path(__file__).with_name("metrics.json")
-REGISTRY = json.loads(REGISTRY_FILE.read_text(encoding="utf-8-sig"))
-DEFINITIONS = REGISTRY["metrics"]
 FIELDS = REGISTRY["fields"]
 if DEFINITIONS.keys() != {"gmv", "orders", "conversion", "units"}:
     raise ValueError("metrics.json 的指标必须与已实现的 SQL 分支一致。")
@@ -248,7 +245,8 @@ def proposals(workbook):
     for metric, rule in draft.items():
         found = definition_checks.extract(metric, evidence(workbook, metric), DEFINITIONS[metric]["document"])
         for field, item in found.items():
-            rule[field] = item["value"]
+            if item["state"] != "未识别":
+                rule[field] = item["value"]
     return draft
 
 
@@ -921,13 +919,21 @@ def run_audit(workbook, rules, mode, sql_generator=None, reference=None, *, top_
                         row["unit_warning"] = "报表值疑似以百分数存储，请核对 0–100 与 0–1 的量纲。对账保留原值。"
                         row["reason"] += " " + row["unit_warning"]
             add_drilldowns(db, metric, rule, workbook["months"], results[metric], detail_trials, top_n, budget)
+    defaults = proposals(workbook)
     for metric, rule in rules.items():
         if metric in report_sql and "blocked" in results[metric]:
             results[metric]["sql_checks"] = {"business": {"fingerprint": fingerprint(report_sql[metric])[:12],
                                                          "error": "该指标未完成重算，未执行报表 SQL。"}}
         if isinstance(rule, dict):
+            spec = DEFINITIONS[metric]
+            proof = results[metric]["evidence"]
+            fields = definition_checks.extract(metric, proof, spec["document"])
+            for key, field in fields.items():
+                if field["state"] == "未识别":
+                    field["matches_default"] = rule.get(key) is not None and rule[key] == defaults[metric][key]
+            results[metric]["document_fields"] = fields
             results[metric]["document_issues"] = definition_checks.review(
-                metric, results[metric]["evidence"], DEFINITIONS[metric], rule)
+                metric, proof, spec, rule, fields)
     fallback = any(check.get("error") or check.get("rule", {}).get("different")
                    for item in results.values() if (check := item.get("sql_checks", {}).get("model")))
     return {

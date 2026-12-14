@@ -87,15 +87,18 @@ document.addEventListener("click", async (event) => {
   }
 });
 
-function ruleField(key, value, evidence) {
+function ruleField(key, value, evidence, source) {
   const {label, options} = fields[key];
   const attrs = 'data-field="' + esc(key) + '"';
   const input = options
     ? "<select " + attrs + '><option value="">待确认</option>' + Object.entries(options).map(([id, text]) =>
       '<option value="' + esc(id) + '"' + (id === String(value) ? " selected" : "") + ">" + esc(text) + "</option>").join("") + "</select>"
     : "<input " + attrs + ' value="' + esc(Array.isArray(value) ? value.join("、") : value) + '">';
-  const origin = evidence ? '<small title="' + esc(evidence.cell + " · " + evidence.quote) + '">' +
-    (evidence.value == null ? "原文有冲突" : "原文 · " + esc(Array.isArray(evidence.value)
+  const origin = evidence?.state === "未识别" ?
+    '<small data-unparsed>未识别 · ' + (evidence.has_document ? "文档未明确" : "缺少原文") +
+      "，当前为" + (value == null || value === "" || value.length === 0 ? "待确认" : source) + "</small>" :
+    evidence ? '<small title="' + esc(evidence.cell + " · " + evidence.quote) + '">' +
+    (evidence.value == null ? "文档冲突" : "已识别 · " + esc(Array.isArray(evidence.value)
       ? evidence.value.join("、") : options?.[String(evidence.value)] ?? evidence.value)) + "</small>" : "<small>需人工核实</small>";
   return "<label><span>" + esc(label) + origin + "</span>" + input + "</label>";
 }
@@ -148,10 +151,15 @@ function showInput(data, useModel) {
     (readiness[metric]?.source || readiness[metric]?.report
       ? '<p class="mapping-note">' + esc(readiness[metric].source || readiness[metric].report) + "</p>" : "") +
     '<div class="rule-fields">' + definitions[metric].rule_fields.map((key) =>
-      ruleField(key, data.rules[metric]?.[key], data.extracted?.[metric]?.[key])).join("") +
+      ruleField(key, data.rules[metric]?.[key], data.extracted?.[metric]?.[key],
+        data.saved?.includes(metric) ? "历史确认值" : useModel && !data.draft_warning ? "模型建议值" : "默认值")).join("") +
     "</div>" + documentProof(data.evidence?.[metric]) + "</article>").join("");
   $("#rule-list").querySelectorAll("[data-field]").forEach((control) => {
-    control.addEventListener("input", () => { control.closest(".rule").querySelector(".approved").checked = false; });
+    control.addEventListener("input", () => {
+      control.closest(".rule").querySelector(".approved").checked = false;
+      const hint = control.closest("label").querySelector("[data-unparsed]");
+      if (hint) hint.textContent = hint.textContent.split("，")[0] + (control.value ? "，已手动修改" : "，待确认");
+    });
   });
   $("#sql-schema").textContent = Object.entries({...data.schema, audit_periods: {month: "TEXT"}})
     .map(([key, cols]) => key + " (" + Object.keys(cols).join(", ") + ")").join("\n");
@@ -698,6 +706,16 @@ function reviewOverview(result, rows) {
   const checks = result.checks || [];
   const changes = result.rule_changes || [];
   const chosen = Object.keys(labels).filter((metric) => result.rules[metric]);
+  const docs = chosen.flatMap((key) => Object.entries(result.metrics[key].document_fields || {})
+    .map(([field, item]) => {
+      const value = result.rules[key][field];
+      return cells([labels[key], fields[field].label, item.state,
+        Array.isArray(value) ? value.join("、") : fields[field].options?.[String(value)] ?? value,
+        item.cell ? item.cell + " · " + item.quote : (item.has_document ? "文档未明确" : "缺少本指标原文") +
+          (item.matches_default ? "，当前与本地默认值一致" : "，请核实本次取值")]);
+    }));
+  const missing = chosen.flatMap((key) => Object.entries(result.metrics[key].document_fields || {})
+    .filter(([, item]) => item.state === "未识别").map(([field]) => labels[key] + " · " + fields[field].label));
   const overview = chosen.map((metric) => {
     const groups = rows.filter((row) => row.metric === metric);
     const failures = groups.filter((row) => row.status !== "通过");
@@ -714,6 +732,9 @@ function reviewOverview(result, rows) {
       sample.rule_check, sample.report_check])));
   return '<section class="report-section overview"><h3>指标核对</h3>' +
     table(["指标", "异常 / 全部分组", "最大偏差所在组 · 差额", "业务 SQL"], overview) +
+    (docs.length ? "<details><summary>文档核对 · 未识别 " + missing.length + " 项</summary>" +
+      table(["指标", "字段", "状态", "本次取值", "原文依据或待核实项"], docs) + "</details>" +
+      (missing.length ? '<p class="mapping-note">未识别字段　' + esc(missing.join("、")) + "</p>" : "") : "") +
     (checks.length ? '<div class="check-list">' + checks.map((c) => '<p><strong>' +
       esc(labels[c.metric]) + " · " + esc(c.category) + "</strong>" + esc(c.message) + "</p>").join("") + "</div>" : "") +
     (examples.length ? '<details><summary>查看业务 SQL 差异样例（每项最多 20 组）</summary>' +
@@ -732,7 +753,7 @@ function showReport(result) {
   const important = rows.filter((row) => row.severity === "重要").length;
   const notices = rows.filter((row) => row.severity === "提示").length;
   const conflicts = metrics.reduce((sum, value) => sum + (value.conflict?.length || 0) +
-    (value.document_issues || []).filter((item) => item.field && item.value != null).length +
+    (value.document_issues || []).filter((item) => item.field && (item.value != null || item.state === "文档冲突")).length +
     Object.values(value.sql_checks || {}).filter((item) => item.rule?.different).length, 0);
   const issues = metrics.flatMap((value) => value.rows || []).filter((row) => !["通过", "数值偏差"].includes(row.status)).length;
   const partial = result.uncompared.length > 0;

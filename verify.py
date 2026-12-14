@@ -339,6 +339,14 @@ def verify_definition_checks(base, path, history):
     gmv = opened["rules"]["gmv"]
     assert gmv["include_shipping"] is True and gmv["time_field"] == "下单时间"
     assert opened["extracted"]["gmv"]["refund_cutoff"]["value"] == "month_end"
+    fields = opened["extracted"]["gmv"]
+    assert set(fields) == set(audit.DEFINITIONS["gmv"]["rule_fields"])
+    assert fields["refund_cutoff"]["state"] == "已识别" and "月末" in fields["refund_cutoff"]["quote"]
+    assert fields["refund_cutoff"]["cell"].startswith("补充文档")
+    assert fields["states"]["state"] == "未识别" and gmv["states"]
+    competing = fetch(base, "/api/import", {**source, "document": note + "不含运费。"})
+    assert competing["extracted"]["gmv"]["include_shipping"]["state"] == "文档冲突"
+    assert competing["rules"]["gmv"]["include_shipping"] is None
     rule = {**gmv, "include_shipping": False}
     sql = audit.compile_query("gmv", gmv, opened["months"]) + "\n-- local-only-query"
     payload = {**source, "rules": {"gmv": rule}, "version": opened["version"], "mode": "excel"}
@@ -356,6 +364,7 @@ def verify_definition_checks(base, path, history):
         report = response.read().decode()
         assert "文档与代码核对" in report and "风险清单" in report and "校验 SQL" in report
         assert "local-only-query" not in report and "确认口径与文档不符" in report
+        assert "### 文档核对" in report and "未识别" in report and "有效状态" in report
         assert "原文仅存本机" in report and audit.fingerprint(sql)[:12] in report
     with closing(sqlite3.connect(history)) as db:
         assert db.execute("SELECT sql FROM business_sql WHERE run_id=? AND metric='gmv'",
