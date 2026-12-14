@@ -1,0 +1,119 @@
+{
+  "sources": {
+    "02": {"table": "products", "columns": {"product_id": "TEXT", "品类": "TEXT"}},
+    "03": {
+      "table": "orders",
+      "columns": {
+        "order_id": "TEXT",
+        "下单时间": "TEXT",
+        "支付时间": "TEXT",
+        "订单状态": "TEXT",
+        "商品金额": "REAL",
+        "优惠金额": "REAL",
+        "运费": "REAL"
+      }
+    },
+    "04": {
+      "table": "items",
+      "columns": {"order_id": "TEXT", "product_id": "TEXT", "品类": "TEXT", "数量": "INTEGER", "行金额": "REAL"}
+    },
+    "05": {
+      "table": "refunds",
+      "columns": {"refund_id": "TEXT", "order_id": "TEXT", "退款时间": "TEXT", "退款金额": "REAL"}
+    },
+    "06": {"table": "sessions", "columns": {"session_id": "TEXT", "会话时间": "TEXT", "会话结果": "TEXT"}}
+  },
+  "date_fields": ["下单时间", "会话时间", "支付时间", "退款时间"],
+  "fields": {
+    "time_field": {"label": "月份归属", "type": "string", "options": {"下单时间": "下单时间", "支付时间": "支付时间"}},
+    "states": {"label": "有效状态（用顿号分隔）", "type": "list"},
+    "deduplicate": {"label": "按 ID 去重", "type": "boolean", "options": {"true": "是", "false": "否"}},
+    "deduct_discount": {"label": "扣除优惠金额", "type": "boolean", "options": {"true": "是", "false": "否"}},
+    "include_shipping": {"label": "计入运费", "type": "boolean", "options": {"true": "是", "false": "否"}},
+    "refund_cutoff": {
+      "label": "退款截止",
+      "type": "string",
+      "options": {"month_end": "下单所属月月末", "snapshot": "当前工作簿全部退款", "none": "无需扣除"}
+    },
+    "success": {"label": "成功会话标记", "type": "string"},
+    "all_sessions": {"label": "分母包含所有会话", "type": "boolean", "options": {"true": "是", "false": "否"}},
+    "category_source": {"label": "品类来源", "type": "string", "options": {"products": "标准商品表", "items": "订单明细表"}}
+  },
+  "metrics": {
+    "gmv": {
+      "label": "月度 GMV",
+      "document": "GMV",
+      "related": ["月份归属"],
+      "report": "07",
+      "column": "GMV(元)",
+      "grain": "月份",
+      "precision": 2,
+      "excel_format": "#,##0.00",
+      "tolerance": {"absolute": 0, "relative": 0},
+      "materiality": 0,
+      "required": {"03": ["order_id", "订单状态", "商品金额"]},
+      "rule_fields": ["time_field", "states", "deduplicate", "deduct_discount", "include_shipping", "refund_cutoff"],
+      "candidates": [
+        {"title": "按支付月归属", "changes": {"time_field": "支付时间"}, "additional_success": []},
+        {"title": "将运费计入 GMV", "changes": {"include_shipping": true}, "additional_success": []},
+        {"title": "未扣优惠金额", "changes": {"deduct_discount": false}, "additional_success": []}
+      ],
+      "evidence_hint": "核对订单状态、金额字段、优惠扣减和退款截止日。",
+      "next_check": "先核对报表使用的订单状态、金额字段和退款截止日，再用同一个月的订单明细追查差额。"
+    },
+    "orders": {
+      "label": "有效订单数",
+      "document": "有效订单数",
+      "related": ["月份归属"],
+      "report": "07",
+      "column": "有效订单数",
+      "grain": "月份",
+      "precision": 0,
+      "excel_format": "#,##0",
+      "tolerance": {"absolute": 0, "relative": 0},
+      "materiality": 0,
+      "required": {"03": ["order_id", "订单状态"]},
+      "rule_fields": ["time_field", "states", "deduplicate"],
+      "candidates": [
+        {"title": "按支付月归属", "changes": {"time_field": "支付时间"}, "additional_success": []},
+        {"title": "按订单行计数", "changes": {"deduplicate": false}, "additional_success": []}
+      ],
+      "evidence_hint": "核对日期字段、有效状态和订单去重键。",
+      "next_check": "取一个有偏差的月份，逐项对照报表的日期字段、有效状态和 COUNT 使用的订单键。"
+    },
+    "conversion": {
+      "label": "下单转化率",
+      "document": "下单转化率",
+      "related": [],
+      "report": "07",
+      "column": "下单转化率",
+      "grain": "月份",
+      "precision": 6,
+      "excel_format": "0.000000",
+      "tolerance": {"absolute": 0, "relative": 0},
+      "materiality": 0,
+      "required": {"06": ["session_id", "会话时间", "会话结果"]},
+      "rule_fields": ["deduplicate", "success", "all_sessions"],
+      "candidates": [{"title": "将加购未下单计入成功会话", "changes": {}, "additional_success": ["加购未下单"]}],
+      "evidence_hint": "分别核对分子、分母、成功事件和会话去重键。",
+      "next_check": "分别提取报表分子和分母，核对成功事件、会话去重键和访问范围。"
+    },
+    "units": {
+      "label": "品类销量",
+      "document": "销量",
+      "related": ["有效订单数", "月份归属", "品类"],
+      "report": "08",
+      "column": "销量(件)",
+      "grain": "品类",
+      "precision": 0,
+      "excel_format": "#,##0",
+      "tolerance": {"absolute": 0, "relative": 0},
+      "materiality": 0,
+      "required": {"03": ["order_id", "订单状态"], "04": ["order_id", "数量"]},
+      "rule_fields": ["time_field", "states", "deduplicate", "category_source"],
+      "candidates": [{"title": "按明细原始品类汇总", "changes": {"category_source": "items"}, "additional_success": []}],
+      "evidence_hint": "按商品 ID 核对标准品类映射和成交订单范围。",
+      "next_check": "按商品 ID 对齐标准品类，查看报表是否引用历史别名，再核对纳入统计的订单状态。"
+    }
+  }
+}
