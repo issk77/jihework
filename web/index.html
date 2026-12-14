@@ -1,0 +1,114 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>指标口径稽核</title>
+  <link rel="stylesheet" href="/style.css">
+  <script src="/app.js" defer></script>
+</head>
+<body>
+  <header class="masthead">
+    <div class="masthead-inner">
+      <a class="brand" href="/"><span class="mark" aria-hidden="true">✓</span>指标口径稽核</a>
+      <nav aria-label="页面导航"><a href="#workspace">校验工作台</a><a href="#history">运行历史</a></nav>
+    </div>
+  </header>
+  <main>
+    <section class="hero" id="workspace">
+      <div><h1>指标稽核工作台</h1><p>从指标文档提取规则，核对报表、业务 SQL 与明细重算结果。</p></div>
+      <button type="button" id="add" class="primary"><span aria-hidden="true">＋</span> 添加文件</button>
+    </section>
+    <dialog id="import-dialog">
+      <form id="import-form">
+        <h2>添加数据与口径</h2>
+        <label for="path">本机文件路径</label>
+        <input id="path" placeholder="D:\数据\报表.xlsx" spellcheck="false" required>
+        <p>支持 .xlsx、.xlsm、.xls、.xlsb、.xltx 和 .xltm。工作表名称和顺序不限，无需指定前缀。读入后可查看每张表的数据概览。</p>
+        <details id="extra-document"><summary>补充指标文档（可选）</summary>
+          <p>支持 UTF-8 的 Markdown 和纯文本。每项用“指标名：说明”或二级标题。同名条目替换工作簿中的定义。</p>
+          <input id="doc-file" type="file" accept=".md,.txt" aria-label="选择指标文档">
+          <textarea id="doc-text" aria-label="口径说明" rows="6" maxlength="16000" placeholder="月份归属：按下单时间归属&#10;GMV：不含运费，扣除优惠和截至月末的退款&#10;有效订单数：按订单号去重"></textarea>
+          <p>支持 GMV、有效订单数、下单转化率、销量、月份归属和品类。</p>
+        </details>
+        <label id="model-option" class="check" hidden><input type="checkbox" id="model">使用模型解析口径和生成 SQL（会发送口径文档和字段结构）</label>
+        <p class="form-error" id="import-error" role="alert"></p>
+        <div class="actions"><button type="button" id="cancel-import">取消</button><button class="primary" type="submit" id="import-submit">读入 Excel</button></div>
+      </form>
+    </dialog>
+    <section class="panel empty" id="empty">
+      <div class="resume">
+        <div><span class="eyebrow" id="resume-label">开始稽核</span>
+          <h2 id="resume-name">准备好业务报表和源数据了吗？</h2>
+          <p id="resume-note">将报表和底层明细放在同一工作簿。指标文档可以单独提供。</p>
+        </div>
+        <button id="resume-open" type="button">选择工作簿</button>
+      </div>
+      <div class="workflow">
+        <article><b>01</b><h3>识别口径</h3><p>查看字段映射与文档原句，确认去重、状态和时间口径。</p></article>
+        <article><b>02</b><h3>交叉核对</h3><p>用明细重算报表，可同时核验业务 SQL 的分组结果。</p></article>
+        <article><b>03</b><h3>定位偏差</h3><p>对比历次口径和数值，追踪异常订单，导出风险清单。</p></article>
+      </div>
+    </section>
+    <section class="panel" id="input-section" hidden></section>
+    <section class="panel" id="rules-section" hidden>
+      <div class="section-title"><div><h2>确认口径</h2><p id="rules-note">核对原文，勾选本次运行的指标。</p></div></div>
+      <div id="rule-list" class="rule-list"></div>
+      <details id="business-panel"><summary>核验业务报表 SQL（可选）</summary>
+        <p>粘贴已适配下方表结构的只读 SQLite 查询，每个分组一行，返回 bucket、value 两列。月份用 YYYY-MM。查询仅在本机执行，历史保留结果摘要、指纹及最多 20 组差异样例。</p>
+        <details><summary>可查询的表和字段</summary><pre id="sql-schema"></pre></details>
+        <div id="business-inputs"></div>
+      </details>
+      <div class="run-bar">
+        <label>每组下钻条数<input id="top-n" type="number" min="1" max="50" value="20" required></label>
+        <label>当前报表
+          <select id="mode">
+            <option value="excel">Excel 业务方报表</option>
+            <option value="simulation_base">内置模拟报表 · 基线</option>
+            <option value="simulation_changed">内置模拟报表 · 变更版</option>
+          </select>
+        </label>
+        <button type="button" id="run" class="primary">运行校验</button>
+      </div>
+      <div class="baseline-options" id="baseline-options">
+        <label class="check"><input type="checkbox" id="custom-baseline">使用自选 Excel 基线</label>
+        <div id="baseline-fields" hidden>
+          <label for="baseline-path">基线 Excel 的本机路径</label>
+          <input id="baseline-path" placeholder="D:\数据\基线.xlsx" spellcheck="false" aria-describedby="baseline-hint">
+          <p id="baseline-hint">用该文件的报表值作为历史对照。底层明细和指标口径继续使用当前工作簿。</p>
+        </div>
+      </div>
+      <p class="form-error" id="run-error" role="alert"></p>
+    </section>
+    <section class="panel" id="results" hidden aria-live="polite"></section>
+    <dialog id="verdict-dialog" aria-labelledby="verdict-title">
+      <form id="verdict-form">
+        <h2 id="verdict-title">人工判定</h2>
+        <p id="verdict-previous"></p>
+        <label>本次判定<select id="verdict-choice" required>
+          <option value="">请选择</option>
+          <option>已确认原因</option><option>误报</option><option>待查</option><option>已修复</option>
+        </select></label>
+        <label>备注<textarea id="verdict-note" rows="4" maxlength="1000"></textarea></label>
+        <p id="verdict-error" class="form-error" role="alert"></p>
+        <div class="actions"><button type="button" id="verdict-cancel">取消</button>
+          <button class="primary" type="submit">保存判定</button></div>
+      </form>
+    </dialog>
+    <section class="panel" id="history">
+      <details id="history-details" open>
+        <summary><strong>运行历史</strong> <span id="history-count"></span></summary>
+        <div class="history-tools"><button type="button" id="history-expand">放大查看</button></div>
+        <div id="history-compact"><div id="history-list"><p>暂无记录。</p></div></div>
+      </details>
+      <dialog id="history-dialog" aria-labelledby="history-dialog-title">
+        <div class="section-title">
+          <h2 id="history-dialog-title">运行历史</h2>
+          <button type="button" id="history-close">缩回</button>
+        </div>
+        <div id="history-large"></div>
+      </dialog>
+    </section>
+  </main>
+</body>
+</html>
