@@ -159,6 +159,11 @@ def cloud_target(value):
         raise ValueError("请填写服务商提供的 HTTPS API Base URL，地址中不要包含密钥或查询参数。") from None
     if not model or len(model) > 200:
         raise ValueError("请填写服务商控制台显示的模型 ID。")
+    if parsed.hostname == "api.deepseek.com":
+        if parsed.path.rstrip("/") not in ("", "/v1", "/chat/completions", "/v1/chat/completions"):
+            raise ValueError("DeepSeek 官方直连请填写 https://api.deepseek.com，工作台会补齐 Chat Completions 路径。")
+        if model.casefold() in ("deepseek-chat", "deepseek-reasoner"):
+            raise ValueError("DeepSeek 官方接口已停用该旧模型名，请改用 deepseek-flash 或 deepseek-v4-pro。")
     url = url.rstrip("/")
     endpoint = url if parsed.path.rstrip("/").endswith("/chat/completions") else url + "/chat/completions"
     return endpoint, model
@@ -177,6 +182,36 @@ class NoRedirect(HTTPRedirectHandler):
         return None
 
 
+def cloud_error_hint(error):
+    # Provider messages may echo the workbook, prompt or credentials. Return only known diagnostics.
+    hints = {
+        401: "认证失败，请检查该服务商的 API Key。",
+        402: "账号余额不足，请检查服务商账户。",
+        403: "访问被拒绝，请核对模型权限和服务商访问限制。",
+        404: "未找到接口或模型，请核对 API 地址和模型 ID。",
+        413: "请求体过大，请缩小工作簿或拆分数据。",
+        429: "达到调用频率或配额限制，请检查额度并稍后重试。",
+    }
+    if error.code not in (400, 404, 422):
+        return hints.get(error.code, "服务暂时不可用，请检查服务状态。" if error.code >= 500 else "请检查服务商配置。")
+    try:
+        body = json.loads(error.read(16_384))
+        info = body.get("error", body) if isinstance(body, dict) else {}
+        detail = str(info).casefold()
+    except (ValueError, OSError, RecursionError):
+        detail = ""
+    if any(word in detail for word in ("context length", "context_length", "context window", "too many tokens",
+                                        "input too long", "上下文", "输入过长")):
+        return "输入超出模型上下文，请使用长上下文模型或拆分数据。"
+    if "response_format" in detail or "json_object" in detail or "json mode" in detail:
+        return "服务商拒绝 JSON 输出参数，请选择支持 JSON 对象输出的 Chat Completions 模型。"
+    if "thinking" in detail or "reasoning_effort" in detail:
+        return "服务商拒绝了思考模式参数，请检查模型版本与接口兼容性。"
+    if "model" in detail or "模型" in detail:
+        return "服务商提示模型参数异常，请核对模型 ID 是否存在、是否已停用及账号权限。"
+    return hints.get(error.code, "请求格式或参数不被接受。请先在云端模型设置中测试连接，核对接口与模型 ID。")
+
+
 def call_http(url, payload, api_key=None):
     headers = {"Content-Type": "application/json"}
     if api_key:
@@ -187,7 +222,8 @@ def call_http(url, payload, api_key=None):
         with build_opener(ProxyHandler({}), NoRedirect()).open(request, timeout=TIMEOUT) as response:
             return json.loads(response.read(250_000))
     except HTTPError as error:
-        hint = "请核对 API Key、模型权限和服务地址。" if api_key else "请核对服务配置。"
+        with error:
+            hint = cloud_error_hint(error) if api_key else "请核对服务配置。"
         raise ValueError(f"{label}返回 HTTP {error.code}。{hint}") from error
     except (URLError, TimeoutError) as error:
         raise ValueError(f"{label}连接失败或超时，请检查服务后重试。") from error
@@ -338,11 +374,23 @@ def run_adapter(key, settings, instruction, task):
             else:
                 url, model = settings
                 endpoint, api_key = url + "/chat/completions", None
-            reply = call_http(endpoint, {
+            body = {
                 "model": model, "stream": False, "response_format": {"type": "json_object"},
                 "messages": [{"role": "system", "content": instruction}, {"role": "user", "content": encode(task)}],
-            }, api_key)
-            return json.loads(reply["choices"][0]["message"]["content"])
+            }
+            if key == "cloud" and urlsplit(endpoint).hostname == "api.deepseek.com":
+                body.update(thinking={"type": "disabled"}, max_tokens=8192)
+                body["messages"][0]["content"] += '\n仅返回一个合法的 json 对象，遵守上面的字段要求。'
+            reply = call_http(endpoint, body, api_key)
+            choice = reply["choices"][0]
+            if not isinstance(choice, dict):
+                raise ValueError("服务商没有返回有效的 Chat Completions 结果。")
+            if choice.get("finish_reason") == "length":
+                raise ValueError("模型输出达到长度限制，JSON 未完整返回。请缩短分析要求。")
+            content = choice["message"]["content"]
+            if not isinstance(content, str) or not content.strip():
+                raise ValueError("模型未返回有效内容，请检查该模型的 JSON 输出支持。")
+            return json.loads(content)
         RUNTIME.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix="review-", dir=RUNTIME) as directory:
             scratch = Path(directory)

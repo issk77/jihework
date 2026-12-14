@@ -99,7 +99,8 @@ def analyze(settings, question, parts):
                 raise ValueError("模型返回的分批摘要过长。")
             notes.append({"batch": i + 1, "summary": answer})
         except ValueError as error:
-            raise ValueError(f"第 {i+1}/{calls} 次请求失败，已停止。之前的请求可能已计费。{error}") from error
+            prior = f"此前已完成 {i} 次请求，可能已计费。" if i else ""
+            raise ValueError(f"第 {i+1}/{calls} 次请求失败，已停止。{prior}{error}") from error
 
 
 def process(payload, *, send):

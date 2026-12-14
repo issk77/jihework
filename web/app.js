@@ -12,7 +12,11 @@ let agents = [];
 let selectedAgent = "";
 let agentPoll = null;
 let lastPath = "";
-const gpt = {url: "https://api.openai.com/v1", model: "gpt-5.4-mini"};
+const cloudPresets = {
+  deepseek: {url: "https://api.deepseek.com", model: "deepseek-flash"},
+  gpt: {url: "https://api.openai.com/v1", model: "gpt-5.4-mini"},
+};
+const defaultCloud = cloudPresets.deepseek;
 let cloudConfig = null, serverModel = false, previewTicket = "", previewVersion = 0;
 
 function esc(value) {
@@ -28,15 +32,21 @@ async function api(path, data) {
   return result;
 }
 
+function fillCloud(values) {
+  const vendor = Object.keys(cloudPresets).find(key => values.url === cloudPresets[key].url) || "custom";
+  $("#cloud-vendor").value = vendor;
+  $("#cloud-url").value = values.url;
+  $("#cloud-url").readOnly = vendor !== "custom";
+  $("#cloud-model").value = values.model;
+  if (vendor === "deepseek") $("#cloud-model").setAttribute("list", "deepseek-models");
+  else $("#cloud-model").removeAttribute("list");
+  $("#cloud-key").value = values.api_key || "";
+  clearCheck();
+}
+
 function openCloud() {
   if ($("#whole-preview").disabled) return;
-  const values = cloudConfig || gpt;
-  $("#cloud-vendor").value = values.url === gpt.url ? "gpt" : "custom";
-  $("#cloud-url").value = values.url;
-  $("#cloud-url").readOnly = values.url === gpt.url;
-  $("#cloud-model").value = values.model;
-  $("#cloud-key").value = values.api_key || "";
-  $("#cloud-error").textContent = "";
+  fillCloud(cloudConfig || defaultCloud);
   $("#cloud-dialog").showModal();
 }
 
@@ -51,7 +61,7 @@ function clearPreview() {
 }
 
 function cloudLabel() {
-  return cloudConfig ? cloudConfig.model + " · " + cloudConfig.url : "尚未配置 · 默认 OpenAI " + gpt.model;
+  return cloudConfig ? cloudConfig.model + " · " + cloudConfig.url : "尚未配置 · 默认 DeepSeek " + defaultCloud.model;
 }
 
 function updateCloud(config) {
@@ -72,25 +82,48 @@ function updateCloud(config) {
 
 $("#cloud-settings").onclick = $("#whole-settings").onclick = openCloud;
 $("#cloud-vendor").onchange = () => {
-  const official = $("#cloud-vendor").value === "gpt";
-  $("#cloud-url").readOnly = official;
-  $("#cloud-url").value = official ? gpt.url : "";
-  $("#cloud-model").value = official ? gpt.model : "";
-  $("#cloud-key").value = "";
+  fillCloud(cloudPresets[$("#cloud-vendor").value] || {url: "", model: ""});
 };
 $("#cloud-url").oninput = () => { $("#cloud-key").value = ""; };
-$("#cloud-dialog").onclose = () => { $("#cloud-key").value = ""; };
+$("#cloud-dialog").onclose = () => { $("#cloud-key").value = ""; clearCheck(); };
 $("#cloud-cancel").onclick = () => $("#cloud-dialog").close();
 $("#cloud-clear").onclick = () => { updateCloud(null); $("#cloud-dialog").close(); };
-$("#cloud-form").onsubmit = async (event) => {
-  event.preventDefault();
+let checkVersion = 0;
+function clearCheck() {
+  checkVersion++;
+  $("#cloud-error").textContent = $("#cloud-check").textContent = "";
+  $("#cloud-test").disabled = false;
+}
+$("#cloud-form").oninput = clearCheck;
+async function checkCloud(test) {
+  if (!$("#cloud-form").reportValidity()) return;
+  clearCheck();
+  const version = checkVersion;
   const config = {url: $("#cloud-url").value.trim(), model: $("#cloud-model").value.trim(),
     api_key: $("#cloud-key").value.trim()};
+  $("#cloud-test").disabled = true;
+  if (test) $("#cloud-check").textContent = "正在测试连接…";
   try {
-    await api("/api/cloud/settings", config);
+    const result = await api(test ? "/api/cloud/test" : "/api/cloud/settings", config);
+    if (version !== checkVersion) return;
+    if (test) {
+      $("#cloud-check").textContent = "连接和 JSON 测试通过 · " + result.model + "。请点击「应用到本页」。";
+      return;
+    }
     updateCloud(config);
     $("#cloud-dialog").close();
-  } catch (error) { $("#cloud-error").textContent = error.message; }
+  } catch (error) {
+    if (version !== checkVersion) return;
+    $("#cloud-check").textContent = "";
+    $("#cloud-error").textContent = error.message;
+  } finally {
+    if (version === checkVersion) $("#cloud-test").disabled = false;
+  }
+}
+$("#cloud-test").onclick = () => checkCloud(true);
+$("#cloud-form").onsubmit = (event) => {
+  event.preventDefault();
+  checkCloud(false);
 };
 
 $("#whole-question").oninput = clearPreview;
@@ -98,7 +131,7 @@ $("#whole-agree").onchange = () => { $("#whole-send").disabled = !$("#whole-agre
 $("#whole-preview").onclick = async () => {
   clearPreview();
   const version = previewVersion;
-  const {url, model} = cloudConfig || gpt;
+  const {url, model} = cloudConfig || defaultCloud;
   const status = $("#whole-status");
   status.textContent = "正在本机读取全部工作表…";
   try {

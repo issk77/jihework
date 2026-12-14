@@ -174,6 +174,40 @@ def verify_cloud(base, run, history):
     assert any(item["id"] == "cloud" for item in fetch(base, "/api/config")["agents"])
 
 
+def verify_deepseek(base, history):
+    settings = {"url": "https://api.deepseek.com", "model": "deepseek-flash", "api_key": "local-test-secret"}
+    client = Mock()
+
+    def reject(route, config, expected):
+        try:
+            fetch(base, route, config)
+        except HTTPError as error:
+            message = json.load(error)["error"]
+            assert expected in message and settings["api_key"] not in message and "private-row" not in message
+        else:
+            raise AssertionError("Invalid cloud configuration or reply accepted")
+
+    with patch("agent_adapters.build_opener", return_value=client):
+        for model in ("deepseek-chat", "deepseek-reasoner"):
+            reject("/api/cloud/settings", {**settings, "model": model}, "deepseek-flash")
+        reject("/api/cloud/settings", {**settings, "url": settings["url"] + "/anthropic"}, "官方直连")
+        assert not client.open.called
+        client.open.return_value = BytesIO(audit.encode({"choices": [{"message": {"content": '{"ok":true}'}}]}).encode())
+        result = fetch(base, "/api/cloud/test", {**settings, "question": "private-row", "path": "private-row"})
+        request = client.open.call_args.args[0]
+        assert request.full_url == result["endpoint"] == "https://api.deepseek.com/chat/completions"
+        assert b"private-row" not in request.data and settings["api_key"].encode() not in request.data
+        body = json.loads(request.data)
+        assert body["model"] == "deepseek-flash" and body["thinking"] == {"type": "disabled"}
+        assert body["response_format"] == {"type": "json_object"} and body["max_tokens"] > 0
+        for code, detail, hint in [(400, "Model Not Exist", "模型参数"), (400, "maximum context length", "上下文"),
+                                   (400, "response_format", "JSON"), (401, "", "认证失败"), (402, "", "余额不足")]:
+            data = audit.encode({"error": {"message": detail + " private-row " + settings["api_key"]}})
+            client.open.side_effect = HTTPError(request.full_url, code, "error", {}, BytesIO(data.encode()))
+            reject("/api/cloud/test", settings, hint)
+        assert settings["api_key"].encode() not in history.read_bytes()
+
+
 def verify_cloud_workbook(base, path, history):
     import cloud_workbook
     settings = {"url": "https://api.openai.com/v1", "model": "gpt-5.4-mini", "api_key": "test-key-ephemeral"}
@@ -187,6 +221,7 @@ def verify_cloud_workbook(base, path, history):
         assert settings["api_key"].encode() not in request.data and str(path).encode() not in request.data
         data = json.loads(request.data)
         assert data["model"] == settings["model"]
+        assert "thinking" not in data and "max_tokens" not in data
         sent.append(json.loads(data["messages"][1]["content"]))
         result = {"analysis": "完成核对"}
         return BytesIO(audit.encode({"choices": [{"message": {"content": audit.encode(result)}}]}).encode())
@@ -609,6 +644,7 @@ def verify(path, history):
             verify_agent_scope(actual, changed)
             verify_agent_decisions(base, actual, history)
             verify_cloud_workbook(base, path, history)
+            verify_deepseek(base, history)
         finally:
             server.shutdown()
             thread.join()

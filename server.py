@@ -427,9 +427,13 @@ class Dashboard(BaseHTTPRequestHandler):
             if not 0 < length <= limit:
                 raise ValueError("请求长度有误。")
             payload = json.loads(self.rfile.read(length))
-            if self.path == "/api/cloud/settings":
-                endpoint, name, _ = agent_adapters.cloud_settings(payload)
-                self.send_json({"endpoint": endpoint, "model": name})
+            if self.path in ("/api/cloud/settings", "/api/cloud/test"):
+                settings = agent_adapters.cloud_settings(payload)
+                if self.path == "/api/cloud/test":
+                    reply = agent_adapters.run_adapter("cloud", settings, '仅返回 JSON 对象 {"ok":true}。', {"test": True})
+                    if not isinstance(reply, dict) or reply.get("ok") is not True:
+                        raise ValueError("已连接服务商，但模型未按要求返回测试 JSON。")
+                self.send_json({"endpoint": settings[0], "model": settings[1]})
                 return
             if self.path in {"/api/export", "/api/agent/run", "/api/agent/import", "/api/agent/decision", "/api/verdict"}:
                 self.report_action(payload)

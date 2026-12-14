@@ -23,15 +23,20 @@
       <form id="cloud-form" autocomplete="off">
         <h2 id="cloud-title">云端模型设置</h2>
         <label>服务商<select id="cloud-vendor">
-          <option value="gpt">OpenAI · GPT</option><option value="custom">其他兼容服务</option>
+          <option value="deepseek">DeepSeek 官方</option><option value="gpt">OpenAI · GPT</option>
+          <option value="custom">其他兼容服务</option>
         </select></label>
         <label>API Base URL<input type="url" id="cloud-url" maxlength="2048" required></label>
         <label>模型 ID<input id="cloud-model" maxlength="200" required></label>
+        <datalist id="deepseek-models"><option value="deepseek-flash"></option><option value="deepseek-v4-pro"></option></datalist>
         <label>API Key<input type="password" id="cloud-key" autocomplete="off" required></label>
         <p>支持 Chat Completions 和 JSON 输出。请核对服务商域名后填写其密钥。更换地址将清空密钥。配置仅在本页有效，刷新后清除。</p>
+        <p>测试连接会发出一次可能计费的短请求，不含 Excel 或业务问题。应用设置仅检查格式。</p>
+        <p id="cloud-check" role="status"></p>
         <p id="cloud-error" class="form-error" role="alert"></p>
         <div class="actions"><button type="button" id="cloud-clear">清除设置</button>
           <button type="button" id="cloud-cancel">取消</button>
+          <button type="button" id="cloud-test">测试连接</button>
           <button type="submit" class="primary">应用到本页</button></div>
       </form>
     </dialog>
