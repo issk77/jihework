@@ -2,3 +2,9 @@ __pycache__/
 .deps/
 .edge-test/
 data/
+reports/
+*.sqlite3
+*.sqlite3-*
+.env
+.env.*
+~$*.xls*
