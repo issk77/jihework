@@ -90,9 +90,13 @@ python -B server.py
 
 ## 可选模型
 
-点击「云端模型设置」，页面默认使用 [DeepSeek 官方接口](https://api-docs.deepseek.com/zh-cn/) `https://api.deepseek.com` 和 `deepseek-flash`，也可填 `deepseek-v4-pro`。直连时使用非思考模式与 JSON 输出。可随时切换到 OpenAI · GPT 或其他兼容 Chat Completions 和 JSON 输出的服务商。密钥仅留在页面和请求内存中，刷新即清除。更换服务商时请核对域名并重新填写对应密钥。
+点击「云端模型设置」，首次配置默认使用 [DeepSeek 官方接口](https://api-docs.deepseek.com/zh-cn/) `https://api.deepseek.com` 和 `deepseek-flash`，也可填 `deepseek-v4-pro`。直连时使用非思考模式与 JSON 输出。可随时切换到 OpenAI · GPT 或其他兼容 Chat Completions 和 JSON 输出的服务商。
 
-建议先点击「测试连接」，它只向所选模型发送一次固定的 JSON 测试请求，可能计费，不含 Excel。通过后点击「应用到本页」。单独应用设置只做本地格式检查。若短请求成功而整本分析报 400，请按服务商错误提示检查模型参数和输入长度。工作台只显示归类后的错误提示，不记录服务商返回的原始错误文本。
+输入 API Key，点击「保存并使用」。每个服务地址和模型 ID 组合保留一条独立配置。刷新或重启自动恢复上一次选中的模型。通过「已保存的配置」切换时无需重输密钥。同一地址更换模型 ID 时可留空密钥沿用原配置，另存后各自独立。要更换某个模型的密钥，选中该配置并输入新密钥。「停用并保留」取消自动选用，「删除此配置」仅移除选中项，不会在服务商处撤销密钥。
+
+密钥由 [Windows DPAPI](https://learn.microsoft.com/zh-cn/windows/win32/api/dpapi/nf-dpapi-cryptprotectdata) 按当前 Windows 账户加密。服务地址和模型名以明文保存，请勿在这些字段中粘贴密钥。默认配置库为 `data/history.cloud.sqlite3`，与运行历史分开。换电脑或 Windows 账户后可能需要重新输入。可操作当前账户和本机看板的人可以使用已保存的配置，请勿共享账户或配置库。
+
+「测试连接」只向所选模型发送一次固定的 JSON 测试请求，可能计费，不含 Excel。单独保存只做本地检查。若短请求成功而整本分析报 400，请按服务商错误提示检查模型参数和输入长度。工作台只显示归类后的错误提示，不记录服务商返回的原始错误文本。
 
 页面配置可用于以下三处，各自独立触发。
 
@@ -118,7 +122,7 @@ python -B server.py
 | --- | --- |
 | Codex CLI | 自动识别本机 `codex.exe`，也可用 `METRIC_AUDIT_CODEX_EXE` 指定可执行文件。首次双击 `登录稽核 Codex.cmd`，按终端里的 OpenAI 官方指引登录。工作进程的认证和状态保存在项目的 `data/agent-runtime/codex`。如已有自己管理的 Codex App Server，也可通过 `METRIC_AUDIT_CODEX_REMOTE` 指定其地址，认证由该服务管理。 |
 | WorkBuddy Code CLI | 优先使用项目 D 盘中的官方独立 CLI，其次识别本机原生 `codebuddy` 或 WorkBuddy 桌面版内附的 CLI。可用 `METRIC_AUDIT_WORKBUDDY_EXE` 或 `METRIC_AUDIT_WORKBUDDY_DIR` 指定。首次双击 `登录稽核 WorkBuddy.cmd`，按终端提示完成登录，回到看板即可单击提交。独立 CLI 配置保存在 `data/agent-runtime/workbuddy-native`，桌面内附 CLI 使用 `data/agent-runtime/workbuddy`。 |
-| 自定义云端模型 | 在 Agent 下拉框选「自定义云端模型」。从服务商控制台获取 API Key，填写兼容 Chat Completions 的 HTTPS API Base URL 和模型 ID，再点击「后台分析并回填」。服务需支持 `response_format: json_object`。密钥只留在当前页面和任务内存中，刷新页面后需重新填写。 |
+| 自定义云端模型 | 在 Agent 下拉框选「自定义云端模型」，选择本机已保存的配置或添加新配置，再点击「后台分析并回填」。服务需支持 `response_format: json_object`。 |
 | 其他 Agent 的命令行 | 设置 `METRIC_AUDIT_AGENT_COMMAND` 为 JSON 参数数组，例如 `["python","D:/agents/my_bridge.py"]`。适配命令从 stdin 读任务，在 stdout 输出结果。 |
 | 其他 Agent 的本地服务 | 设置 `METRIC_AUDIT_AGENT_BRIDGE_URL` 为本机 HTTP 端点。看板用 POST 发送任务，端点返回结果。支持 OpenAI Chat Completions 格式的本机模型也可通过 `METRIC_AUDIT_AGENT_URL` 和 `METRIC_AUDIT_AGENT_MODEL` 接入。 |
 

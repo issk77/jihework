@@ -21,6 +21,7 @@ import audit
 import definition_checks
 import report_md
 import agent_adapters
+import cloud_profiles
 import cloud_workbook
 import agent_review
 import excel_export
@@ -42,7 +43,7 @@ APP_BUILD = audit.fingerprint([
     *(body.hex() for body, _ in STATIC.values()),
     *((ROOT / file).read_bytes().hex() for file in (
         "server.py", "audit.py", "metrics.json", "metric_registry.py", "definition_checks.py", "report_md.py", "workbook_layout.py", "agent_review.py",
-        "agent_adapters.py", "cloud_workbook.py", "evidence.py", "excel_export.py", "model.py", "workbook_reader.py", "workbook_profile.py",
+        "agent_adapters.py", "cloud_profiles.py", "cloud_workbook.py", "evidence.py", "excel_export.py", "model.py", "workbook_reader.py", "workbook_profile.py",
     )),
 ])
 LABELS = {key: values[0] for key, values in audit.METRICS.items()}
@@ -388,6 +389,8 @@ class Dashboard(BaseHTTPRequestHandler):
                                 "metrics": DISPLAY, "fields": audit.FIELDS,
                                 "agents": providers, "last_path": last_file(self.server.history_path),
                                 "instance_id": instance_id(self.server.history_path)})
+            elif path == "/api/cloud/profiles":
+                self.send_json(cloud_profiles.profiles(self.server.history_path))
             elif path == "/api/history":
                 self.send_json(get_history(self.server.history_path))
             elif path.startswith("/api/markdown/") and path.rsplit("/", 1)[-1].isdigit():
@@ -427,14 +430,22 @@ class Dashboard(BaseHTTPRequestHandler):
             if not 0 < length <= limit:
                 raise ValueError("请求长度有误。")
             payload = json.loads(self.rfile.read(length))
+            if not isinstance(payload, dict):
+                raise ValueError("请求内容格式有误。")
+            history = self.server.history_path
+            if self.path == "/api/cloud/profiles":
+                self.send_json(cloud_profiles.change(history, payload))
+                return
             if self.path in ("/api/cloud/settings", "/api/cloud/test"):
-                settings = agent_adapters.cloud_settings(payload)
+                settings = agent_adapters.cloud_settings(cloud_profiles.resolve(history, payload, allow_model_change=True))
                 if self.path == "/api/cloud/test":
                     reply = agent_adapters.run_adapter("cloud", settings, '仅返回 JSON 对象 {"ok":true}。', {"test": True})
                     if not isinstance(reply, dict) or reply.get("ok") is not True:
                         raise ValueError("已连接服务商，但模型未按要求返回测试 JSON。")
                 self.send_json({"endpoint": settings[0], "model": settings[1]})
                 return
+            if self.path in ("/api/cloud/analyze", "/api/agent/run", "/api/import", "/api/run") and "cloud" in payload:
+                payload["cloud"] = cloud_profiles.resolve(history, payload["cloud"])
             if self.path in {"/api/export", "/api/agent/run", "/api/agent/import", "/api/agent/decision", "/api/verdict"}:
                 self.report_action(payload)
                 return

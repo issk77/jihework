@@ -174,6 +174,64 @@ def verify_cloud(base, run, history):
     assert any(item["id"] == "cloud" for item in fetch(base, "/api/config")["agents"])
 
 
+def verify_cloud_profiles(base, server, history):
+    import sys
+    if sys.platform != "win32":
+        return
+    route = "/api/cloud/profiles"
+    first = {"url": "https://api.deepseek.com", "model": "deepseek-flash", "api_key": "offline-deepseek-key"}
+    second = {"url": "https://api.openai.com/v1", "model": "gpt-5.4-mini", "api_key": "offline-gpt-key"}
+
+    def save(data):
+        rows = fetch(base, route, {**data, "action": "save"})
+        assert rows == fetch(base, route)
+        assert sum(p["active"] for p in rows) == 1 and rows[0]["active"]
+        assert all(set(p) == {"url", "model", "profile_id", "active"} for p in rows)
+        return rows[0]
+
+    def reject(endpoint, data):
+        try:
+            fetch(base, endpoint, data)
+        except HTTPError as error:
+            assert error.code == 400
+            return
+        raise AssertionError("Invalid credential operation accepted")
+
+    with TemporaryDirectory(dir=history.parent) as folder, patch("agent_adapters.run_adapter", return_value={"ok": True}) as call:
+        path = Path(folder) / "test.sqlite3"
+        with patch.object(server, "history_path", path):
+            ds = save(first)
+            gpt = save(second)
+            assert len(fetch(base, route)) == 2 and not call.called
+            for profile, original in ((ds, first), (gpt, second), (ds, first)):
+                assert save(profile) == profile
+                fetch(base, "/api/cloud/test", profile)
+                assert call.call_args.args[1][2] == original["api_key"]
+            pro = save({**ds, "model": "deepseek-v4-pro"})
+            fetch(base, "/api/cloud/test", pro)
+            assert call.call_args.args[1][2] == first["api_key"]
+            call.reset_mock()
+            reject("/api/cloud/test", {**ds, "url": "https://model.example/v1"})
+            reject(route, {**ds, "url": "https://model.example/v1", "action": "save"})
+            with patch("cloud_profiles.protect", side_effect=ValueError("test encryption error")):
+                reject(route, {**gpt, "action": "save", "api_key": "replacement-key"})
+            assert fetch(base, route)[0] == pro
+            updated = save({**gpt, "api_key": "replacement-key"})
+            reject("/api/cloud/test", gpt)
+            assert not call.called
+            fetch(base, "/api/cloud/test", updated)
+            assert call.call_args.args[1][2] == "replacement-key"
+            disabled = fetch(base, route, {"action": "disable"})
+            assert len(disabled) == 3 and not any(p["active"] for p in disabled)
+            save(ds)
+            remaining = fetch(base, route, {"action": "delete", "profile_id": updated["profile_id"]})
+            assert len(remaining) == 2 and remaining[0] == ds
+            reject("/api/cloud/test", updated)
+            raw = path.with_suffix(".cloud.sqlite3").read_bytes()
+            for key in (first["api_key"], second["api_key"], "replacement-key"):
+                assert key.encode() not in raw
+
+
 def verify_deepseek(base, history):
     settings = {"url": "https://api.deepseek.com", "model": "deepseek-flash", "api_key": "local-test-secret"}
     client = Mock()
@@ -657,6 +715,7 @@ def verify(path, history):
             verify_agent_decisions(base, actual, history)
             verify_cloud_workbook(base, path, history)
             verify_deepseek(base, history)
+            verify_cloud_profiles(base, server, history)
         finally:
             server.shutdown()
             thread.join()

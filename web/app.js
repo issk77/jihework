@@ -18,6 +18,7 @@ const cloudPresets = {
 };
 const defaultCloud = cloudPresets.deepseek;
 let cloudConfig = null, serverModel = false, previewTicket = "", previewVersion = 0;
+let cloudProfiles = [];
 
 function esc(value) {
   return String(value ?? "").replace(/[&<>"']/g, (character) =>
@@ -40,13 +41,49 @@ function fillCloud(values) {
   $("#cloud-model").value = values.model;
   if (vendor === "deepseek") $("#cloud-model").setAttribute("list", "deepseek-models");
   else $("#cloud-model").removeAttribute("list");
-  $("#cloud-key").value = values.api_key || "";
+  $("#cloud-profiles").value = values.profile_id || "";
+  $("#cloud-key").value = "";
+  updateKeyHint();
   clearCheck();
 }
 
-function openCloud() {
+function selectedProfile() {
+  return cloudProfiles.find(p => p.profile_id === $("#cloud-profiles").value);
+}
+
+function updateKeyHint() {
+  const saved = selectedProfile();
+  const same = saved && saved.model === $("#cloud-model").value.trim();
+  const typed = $("#cloud-key").value.trim();
+  $("#cloud-key").required = !saved;
+  $("#cloud-key").placeholder = saved ? "留空沿用已保存的密钥" : "输入此服务商的 API Key";
+  $("#cloud-delete").hidden = !same;
+  $("#cloud-key-note").textContent = !saved ? "请核对服务地址。切换模型不会删除其他配置。" :
+    same ? "密钥已保存。如需更换，请输入新密钥。" :
+    "将在同一服务地址下另存模型。留空可沿用所选配置的密钥，原配置保留。";
+  $("#cloud-save").textContent = same ? (typed ? "更新密钥并使用" : "使用此配置") : "保存并使用";
+}
+
+function listProfiles() {
+  const list = $("#cloud-profiles");
+  list.replaceChildren(new Option("＋ 添加新配置", ""));
+  for (const p of cloudProfiles) {
+    list.add(new Option((p.active ? "当前 · " : "") + p.model + " · " + p.url, p.profile_id));
+  }
+  $("#cloud-clear").hidden = !cloudProfiles.some(p => p.active);
+}
+
+async function openCloud() {
   if ($("#whole-preview").disabled) return;
-  fillCloud(cloudConfig || defaultCloud);
+  try {
+    cloudProfiles = await api("/api/cloud/profiles");
+  } catch (error) {
+    window.alert("无法读取本机配置。" + error.message);
+    return;
+  }
+  if ($("#cloud-dialog").open) return;
+  listProfiles();
+  fillCloud(cloudProfiles.find(p => p.active) || cloudProfiles[0] || defaultCloud);
   $("#cloud-dialog").showModal();
 }
 
@@ -66,6 +103,7 @@ function cloudLabel() {
 
 function updateCloud(config) {
   cloudConfig = config;
+  $("#cloud-settings").title = cloudLabel();
   clearPreview();
   $("#model-option").hidden = !(config || serverModel);
   $("#model-target").textContent = config ? cloudLabel() : "使用启动时配置的模型";
@@ -81,37 +119,72 @@ function updateCloud(config) {
 }
 
 $("#cloud-settings").onclick = $("#whole-settings").onclick = openCloud;
+$("#cloud-profiles").onchange = () => fillCloud(selectedProfile() || defaultCloud);
 $("#cloud-vendor").onchange = () => {
-  fillCloud(cloudPresets[$("#cloud-vendor").value] || {url: "", model: ""});
+  const preset = cloudPresets[$("#cloud-vendor").value];
+  fillCloud(cloudProfiles.find(p => p.url === preset?.url) || preset || {url: "", model: ""});
 };
-$("#cloud-url").oninput = () => { $("#cloud-key").value = ""; };
+$("#cloud-url").oninput = () => {
+  $("#cloud-profiles").value = "";
+  $("#cloud-key").value = "";
+};
+$("#cloud-model").oninput = () => {
+  const existing = cloudProfiles.find(p => p.url === $("#cloud-url").value.trim() && p.model === $("#cloud-model").value.trim());
+  if (existing && existing.profile_id !== $("#cloud-profiles").value) {
+    $("#cloud-profiles").value = existing.profile_id;
+    $("#cloud-key").value = "";
+  }
+};
 $("#cloud-dialog").onclose = () => { $("#cloud-key").value = ""; clearCheck(); };
 $("#cloud-cancel").onclick = () => $("#cloud-dialog").close();
-$("#cloud-clear").onclick = () => { updateCloud(null); $("#cloud-dialog").close(); };
+$("#cloud-clear").onclick = () => changeProfile({action: "disable"});
+$("#cloud-delete").onclick = () => {
+  const profile = selectedProfile();
+  if (profile && window.confirm("删除本机保存的 " + profile.model + " 配置和密钥？其他配置会保留。")) {
+    changeProfile({action: "delete", profile_id: profile.profile_id});
+  }
+};
+
+async function changeProfile(payload) {
+  clearCheck();
+  const form = $("#cloud-form");
+  for (const control of form.elements) control.disabled = true;
+  try {
+    cloudProfiles = await api("/api/cloud/profiles", payload);
+    const active = cloudProfiles.find(p => p.active) || null;
+    if (active?.profile_id !== cloudConfig?.profile_id) updateCloud(active);
+    $("#cloud-dialog").close();
+  } catch (error) {
+    $("#cloud-error").textContent = error.message;
+  } finally {
+    for (const control of form.elements) control.disabled = false;
+  }
+}
 let checkVersion = 0;
 function clearCheck() {
   checkVersion++;
   $("#cloud-error").textContent = $("#cloud-check").textContent = "";
   $("#cloud-test").disabled = false;
 }
-$("#cloud-form").oninput = clearCheck;
+$("#cloud-form").oninput = () => { clearCheck(); updateKeyHint(); };
 async function checkCloud(test) {
   if (!$("#cloud-form").reportValidity()) return;
   clearCheck();
   const version = checkVersion;
   const config = {url: $("#cloud-url").value.trim(), model: $("#cloud-model").value.trim(),
-    api_key: $("#cloud-key").value.trim()};
+    profile_id: selectedProfile()?.profile_id, api_key: $("#cloud-key").value.trim()};
+  if (!test) {
+    if (config.api_key && selectedProfile()?.model === config.model &&
+        !window.confirm("确认替换 " + config.model + " 已保存的密钥？")) return;
+    await changeProfile({...config, action: "save"});
+    return;
+  }
   $("#cloud-test").disabled = true;
-  if (test) $("#cloud-check").textContent = "正在测试连接…";
+  $("#cloud-check").textContent = "正在测试连接…";
   try {
-    const result = await api(test ? "/api/cloud/test" : "/api/cloud/settings", config);
+    const result = await api("/api/cloud/test", config);
     if (version !== checkVersion) return;
-    if (test) {
-      $("#cloud-check").textContent = "连接和 JSON 测试通过 · " + result.model + "。请点击「应用到本页」。";
-      return;
-    }
-    updateCloud(config);
-    $("#cloud-dialog").close();
+    $("#cloud-check").textContent = "连接和 JSON 测试通过 · " + result.model + "。";
   } catch (error) {
     if (version !== checkVersion) return;
     $("#cloud-check").textContent = "";
@@ -1182,15 +1255,20 @@ $("#run").addEventListener("click", async () => {
   }
 });
 $("#add").disabled = true;
-api("/api/config").then((config) => {
+api("/api/config").then(async (config) => {
   fields = config.fields;
   labels = Object.fromEntries(config.metrics.map((item) => [item.key, item.label]));
   definitions = Object.fromEntries(config.metrics.map((item) => [item.key, item]));
-  $("#add").disabled = false;
   refreshHistory();
   serverModel = config.model;
   agents = Array.isArray(config.agents) ? config.agents : [];
-  updateCloud(cloudConfig);
+  try {
+    cloudProfiles = await api("/api/cloud/profiles");
+  } catch (error) {
+    $("#cloud-settings").textContent = "云端配置读取失败";
+  }
+  updateCloud(cloudProfiles.find(p => p.active) || null);
+  $("#add").disabled = false;
   lastPath = config.last_path || lastPath;
   if (lastPath) {
     $("#resume-label").textContent = "上次读入";

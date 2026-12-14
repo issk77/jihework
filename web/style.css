@@ -57,6 +57,11 @@ nav { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; font-size:
 #whole-book #whole-status:empty { margin: 0; }
 #whole-book .section-title { flex-wrap: wrap; gap: 6px; }
 #cloud-clear { margin-right: auto; }
+.cloud-saved { display: flex; align-items: end; gap: 8px; }
+.cloud-saved label { min-width: 0; flex: 1; }
+#cloud-delete { color: var(--red); }
+#cloud-form #cloud-key-note { margin-top: 5px; color: var(--green-dark); }
+#cloud-form .actions button { padding: 8px 10px; font-size: .86rem; }
 #cloud-form .actions { flex-wrap: wrap; gap: 8px; }
 #cloud-url:read-only { background: #f2f6f3; }
 #model-target { overflow-wrap: anywhere; }

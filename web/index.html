@@ -22,6 +22,10 @@
     <dialog id="cloud-dialog" aria-labelledby="cloud-title">
       <form id="cloud-form" autocomplete="off">
         <h2 id="cloud-title">云端模型设置</h2>
+        <div class="cloud-saved">
+          <label>已保存的配置<select id="cloud-profiles"></select></label>
+          <button type="button" id="cloud-delete" hidden>删除此配置</button>
+        </div>
         <label>服务商<select id="cloud-vendor">
           <option value="deepseek">DeepSeek 官方</option><option value="gpt">OpenAI · GPT</option>
           <option value="custom">其他兼容服务</option>
@@ -29,15 +33,15 @@
         <label>API Base URL<input type="url" id="cloud-url" maxlength="2048" required></label>
         <label>模型 ID<input id="cloud-model" maxlength="200" required></label>
         <datalist id="deepseek-models"><option value="deepseek-flash"></option><option value="deepseek-v4-pro"></option></datalist>
-        <label>API Key<input type="password" id="cloud-key" autocomplete="off" required></label>
-        <p>支持 Chat Completions 和 JSON 输出。请核对服务商域名后填写其密钥。更换地址将清空密钥。配置仅在本页有效，刷新后清除。</p>
-        <p>测试连接会发出一次可能计费的短请求，不含 Excel 或业务问题。应用设置仅检查格式。</p>
+        <label>API Key<input type="password" id="cloud-key" autocomplete="off" maxlength="2000" required></label>
+        <p id="cloud-key-note"></p>
+        <p>密钥由当前 Windows 账户加密保存在本机。下次打开会使用上次选中的模型。测试连接会发送一次可能计费的短请求，不含 Excel。</p>
         <p id="cloud-check" role="status"></p>
         <p id="cloud-error" class="form-error" role="alert"></p>
-        <div class="actions"><button type="button" id="cloud-clear">清除设置</button>
+        <div class="actions"><button type="button" id="cloud-clear">停用并保留</button>
           <button type="button" id="cloud-cancel">取消</button>
           <button type="button" id="cloud-test">测试连接</button>
-          <button type="submit" class="primary">应用到本页</button></div>
+          <button type="submit" id="cloud-save" class="primary">保存并使用</button></div>
       </form>
     </dialog>
     <dialog id="import-dialog">
