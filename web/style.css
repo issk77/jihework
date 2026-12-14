@@ -30,7 +30,21 @@ p { color: var(--muted); line-height: 1.6; }
 .masthead-inner { min-height: 67px; }
 .brand { color: var(--ink); display: flex; align-items: center; gap: 10px; font-weight: 750; }
 .mark { display: grid; place-items: center; width: 30px; height: 30px; border-radius: 8px; background: var(--green); color: #fff; }
-nav { display: flex; gap: 22px; font-size: .88rem; }
+nav { display: flex; align-items: center; flex-wrap: wrap; gap: 12px; font-size: .88rem; }
+#cloud-dialog { max-height: 90vh; overflow-y: auto; }
+#cloud-form label, #cloud-form p, #whole-book p, #whole-book button, #whole-book .check { margin-top: 12px; }
+#cloud-form p, #whole-book p { font-size: .88rem; overflow-wrap: anywhere; }
+#whole-book summary { color: var(--green-dark); font-weight: 700; }
+#whole-question { font: inherit; border: 1px solid #c7d6ce; border-radius: 7px; padding: 10px; width: 100%; resize: vertical; }
+#whole-confirm, #whole-result { padding: 14px; border-radius: 8px; margin-top: 14px; background: var(--pale); }
+#whole-confirm { background: #fff8eb; }
+#whole-manifest strong, #whole-answer { overflow-wrap: anywhere; white-space: pre-wrap; }
+#whole-answer { line-height: 1.7; margin-top: 10px; }
+#whole-book .section-title { flex-wrap: wrap; gap: 6px; }
+#cloud-clear { margin-right: auto; }
+#cloud-form .actions { flex-wrap: wrap; gap: 8px; }
+#cloud-url:read-only { background: #f2f6f3; }
+#model-target { overflow-wrap: anywhere; }
 main { padding: 40px 0 70px; }
 .hero { padding: 3px 0 25px; }
 .hero p, .section-title p { margin-top: 6px; }
@@ -179,7 +193,10 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 11px; background:
   .resume { padding: 18px; }
   .report-actions { flex-shrink: 1; }
   .masthead-inner, main { width: calc(100% - 24px); }
-  nav { gap: 10px; }
+  nav { gap: 8px; justify-content: flex-end; }
+  .masthead-inner { padding: 10px 0; gap: 8px; }
+  .brand { flex-shrink: 0; }
+  #cloud-settings { padding: 6px 8px; }
   main { padding-top: 24px; }
   .panel { padding: 15px; }
   .hero { align-items: flex-start; }
@@ -190,6 +207,6 @@ pre { white-space: pre-wrap; overflow-wrap: anywhere; padding: 11px; background:
 @media print {
   :root { background: white; }
   main { margin: 0; width: 100%; padding: 0; }
-  nav, button { display: none; }
+  nav, button, #whole-book, #cloud-dialog { display: none; }
   .panel { border: 0; }
 }

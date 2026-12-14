@@ -137,10 +137,10 @@ def describe():
     ]
 
 
-def cloud_settings(value):
-    if not isinstance(value, dict) or not all(isinstance(value.get(field), str) for field in ("url", "model", "api_key")):
-        raise ValueError("请填写云端 API Base URL、模型 ID 和 API Key。")
-    url, model, key = (value[field].strip() for field in ("url", "model", "api_key"))
+def cloud_target(value):
+    if not isinstance(value, dict) or not all(isinstance(value.get(field), str) for field in ("url", "model")):
+        raise ValueError("请填写云端 API Base URL 和模型 ID。")
+    url, model = (value[field].strip() for field in ("url", "model"))
     try:
         parsed = urlsplit(url)
         if (parsed.scheme != "https" or not parsed.hostname or parsed.username or parsed.password
@@ -159,10 +159,16 @@ def cloud_settings(value):
         raise ValueError("请填写服务商提供的 HTTPS API Base URL，地址中不要包含密钥或查询参数。") from None
     if not model or len(model) > 200:
         raise ValueError("请填写服务商控制台显示的模型 ID。")
-    if not key or len(key) > 2000 or not re.fullmatch(r"[!-~]+", key):
-        raise ValueError("请粘贴有效的 API Key，勿包含空格或换行。")
     url = url.rstrip("/")
     endpoint = url if parsed.path.rstrip("/").endswith("/chat/completions") else url + "/chat/completions"
+    return endpoint, model
+
+
+def cloud_settings(value):
+    endpoint, model = cloud_target(value)
+    key = value.get("api_key")
+    if not isinstance(key, str) or not key or len(key) > 2000 or not re.fullmatch(r"[!-~]+", key):
+        raise ValueError("请粘贴有效的 API Key，勿包含空格或换行。")
     return endpoint, model, key
 
 

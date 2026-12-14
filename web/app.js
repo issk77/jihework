@@ -12,7 +12,8 @@ let agents = [];
 let selectedAgent = "";
 let agentPoll = null;
 let lastPath = "";
-let cloudConfig = {url: "https://api.openai.com/v1", model: "", api_key: ""};
+const gpt = {url: "https://api.openai.com/v1", model: "gpt-5.4-mini"};
+let cloudConfig = null, serverModel = false, previewTicket = "", previewVersion = 0;
 
 function esc(value) {
   return String(value ?? "").replace(/[&<>"']/g, (character) =>
@@ -26,6 +27,118 @@ async function api(path, data) {
   if (!response.ok) throw new Error(result.error || "请求失败。");
   return result;
 }
+
+function openCloud() {
+  if ($("#whole-preview").disabled) return;
+  const values = cloudConfig || gpt;
+  $("#cloud-vendor").value = values.url === gpt.url ? "gpt" : "custom";
+  $("#cloud-url").value = values.url;
+  $("#cloud-url").readOnly = values.url === gpt.url;
+  $("#cloud-model").value = values.model;
+  $("#cloud-key").value = values.api_key || "";
+  $("#cloud-error").textContent = "";
+  $("#cloud-dialog").showModal();
+}
+
+function clearPreview() {
+  previewVersion++;
+  previewTicket = "";
+  $("#whole-confirm").hidden = true;
+  $("#whole-agree").checked = false;
+  $("#whole-send").disabled = true;
+  $("#whole-manifest").textContent = "";
+  $("#whole-status").textContent = "";
+}
+
+function cloudLabel() {
+  return cloudConfig ? cloudConfig.model + " · " + cloudConfig.url : "尚未配置 · 默认 OpenAI " + gpt.model;
+}
+
+function updateCloud(config) {
+  cloudConfig = config;
+  clearPreview();
+  $("#model-option").hidden = !(config || serverModel);
+  $("#model-target").textContent = config ? cloudLabel() : "使用启动时配置的模型";
+  $("#whole-target").textContent = cloudLabel();
+  $("#whole-settings").textContent = config ? "切换模型" : "设置云端模型";
+  $("#model").checked = false;
+  if (imported?.model) {
+    imported.model = false;
+    $("#rules-note").textContent = "模型配置已更改。本次改用本地 SQL，如需启用新模型请重新导入并勾选模型解析。";
+  }
+  if (config) selectedAgent = "cloud";
+  syncAgentOptions();
+}
+
+$("#cloud-settings").onclick = $("#whole-settings").onclick = openCloud;
+$("#cloud-vendor").onchange = () => {
+  const official = $("#cloud-vendor").value === "gpt";
+  $("#cloud-url").readOnly = official;
+  $("#cloud-url").value = official ? gpt.url : "";
+  $("#cloud-model").value = official ? gpt.model : "";
+  $("#cloud-key").value = "";
+};
+$("#cloud-url").oninput = () => { $("#cloud-key").value = ""; };
+$("#cloud-dialog").onclose = () => { $("#cloud-key").value = ""; };
+$("#cloud-cancel").onclick = () => $("#cloud-dialog").close();
+$("#cloud-clear").onclick = () => { updateCloud(null); $("#cloud-dialog").close(); };
+$("#cloud-form").onsubmit = async (event) => {
+  event.preventDefault();
+  const config = {url: $("#cloud-url").value.trim(), model: $("#cloud-model").value.trim(),
+    api_key: $("#cloud-key").value.trim()};
+  try {
+    await api("/api/cloud/settings", config);
+    updateCloud(config);
+    $("#cloud-dialog").close();
+  } catch (error) { $("#cloud-error").textContent = error.message; }
+};
+
+$("#whole-question").oninput = clearPreview;
+$("#whole-agree").onchange = () => { $("#whole-send").disabled = !$("#whole-agree").checked || !previewTicket; };
+$("#whole-preview").onclick = async () => {
+  clearPreview();
+  const version = previewVersion;
+  const {url, model} = cloudConfig || gpt;
+  const status = $("#whole-status");
+  status.textContent = "正在本机读取全部工作表…";
+  try {
+    const result = await api("/api/cloud/preview", {path: imported.path, cloud: {url, model},
+      question: $("#whole-question").value});
+    if (version !== previewVersion) return;
+    previewTicket = result.ticket;
+    $("#whole-manifest").innerHTML = "<strong>" + esc(result.file) + " → " + esc(result.model) + " · " +
+      esc(result.endpoint) + "</strong><p>" + result.sheets.length + " 张表 · 约 " + Math.ceil(result.bytes / 1024) +
+      " KiB 数据 · " + result.batches + " 批 · 共 " + result.calls + " 次 API 请求（含汇总）。预览 10 分钟内有效。</p>" +
+      table(["工作表", "可见性", "非空行（含表头）", "可读取的公式"], result.sheets.map(s =>
+        cells([s.name, s.visibility, s.rows, s.formulas])));
+    $("#whole-confirm").hidden = false;
+    $("#whole-agree").disabled = !cloudConfig;
+    status.textContent = cloudConfig ? "仅完成本机预览，尚未发送。" : "预览完成。请先设置云端模型和密钥，再重新预览。";
+  } catch (error) { if (version === previewVersion) status.textContent = error.message; }
+};
+
+$("#whole-send").onclick = async () => {
+  if (!previewTicket || !cloudConfig || !$("#whole-agree").checked) return;
+  const payload = {path: imported.path, question: $("#whole-question").value, cloud: cloudConfig,
+    confirmed: true, ticket: previewTicket};
+  const source = cloudLabel();
+  clearPreview();
+  const status = $("#whole-status");
+  const controls = ["#whole-preview", "#whole-question", "#add", "#whole-settings", "#cloud-settings",
+    "#map-apply", "#run", "#agent-settings"].map($).filter(Boolean);
+  controls.forEach(control => { control.disabled = true; });
+  $("#whole-result").hidden = true;
+  status.textContent = "正在分批请求云端模型，请保留本页。较大的工作簿可能需要几分钟。";
+  try {
+    const reply = await api("/api/cloud/analyze", payload);
+    if (imported.path !== payload.path) return;
+    $("#whole-source").textContent = source + " · " + payload.question;
+    $("#whole-answer").textContent = reply.analysis;
+    $("#whole-result").hidden = false;
+    status.textContent = "已完成 " + reply.calls + " 次请求。分批结果由模型汇总，跨批去重和精确金额请在本机复核。";
+  } catch (error) { status.textContent = error.message; }
+  finally { controls.forEach(control => { control.disabled = false; }); }
+};
 
 function table(headers, body) {
   return '<div class="table-scroll"><table><thead><tr>' +
@@ -120,6 +233,12 @@ function showInput(data, useModel) {
   const readiness = data.readiness || {};
   const canReconcile = Object.values(readiness).some((metric) => !metric.source && !metric.report);
   imported = {...data, model: useModel, supportsMapping};
+  clearPreview();
+  $("#whole-book").hidden = false;
+  $("#whole-book").open = !canReconcile;
+  $("#whole-result").hidden = true;
+  $("#whole-answer").textContent = $("#whole-source").textContent = "";
+  $("#whole-question").value = $("#whole-question").defaultValue;
   lastPath = data.path;
   $("#empty").hidden = true;
   $("#input-section").hidden = false;
@@ -130,12 +249,16 @@ function showInput(data, useModel) {
     "</h2><p>" + (supportsProfile ? data.sheet_names.length + " 张工作表 · " : "") + data.sheets.length +
     (supportsMapping ? " 张已映射 · " : " 张输入表 · ") +
     (data.months.length ? esc(data.months.at(0)) + " 至 " + esc(data.months.at(-1)) : "尚未识别期间") +
-    '</p></div></div><details><summary>查看已读入的表</summary>' +
+    '</p></div><button id="whole-jump" type="button">云端分析整本 Excel</button></div><details><summary>查看已读入的表</summary>' +
     table(["用途", "工作表", "数据行数"], sheetRows) +
     "</details>" + (supportsProfile ? profilePanel(data, !canReconcile) : "") +
     (supportsMapping ? mappingForm(data) : '<p class="mapping-note">' +
       "当前服务使用旧版导入接口，可继续对账。使用「启动看板」重新打开即可使用工作表与列映射。</p>") +
     promptDetails(data.prompt);
+  $("#whole-jump").onclick = () => {
+    $("#whole-book").open = true;
+    $("#whole-book").scrollIntoView({block: "start"});
+  };
   if (supportsMapping) bindMapping(data);
   if (supportsProfile) bindProfile(data);
   $("#custom-baseline").checked = false;
@@ -309,10 +432,14 @@ function bindMapping(data) {
       mapping[section.dataset.role] = sheet ? {sheet, header, fields} : null;
     }
     const useModel = imported.model;
+    const originalCloud = cloudConfig;
     button.disabled = true;
     error.textContent = "";
     try {
-      showInput(await api("/api/import", {path: imported.path, document: imported.document, model: useModel, mapping}), useModel);
+      const response = await api("/api/import", {path: imported.path, document: imported.document, model: useModel, mapping,
+        ...(useModel && cloudConfig ? {cloud: cloudConfig} : {})});
+      if (useModel && originalCloud !== cloudConfig) throw new Error("模型设置已变化，请重新导入。");
+      showInput(response, useModel);
       $("#sheet-mapping").open = true;
     } catch (problem) {
       error.textContent = problem.message;
@@ -572,10 +699,7 @@ function agentPanel() {
     (agents.length ? "" : " hidden") + '><label>Agent<select id="agent-provider"></select></label>' +
     '<button type="button" class="primary" id="agent-start">后台分析并回填</button></div>' +
     '<p id="agent-destination" class="agent-status"></p><div id="cloud-config" class="cloud-config" hidden>' +
-    '<label>API Base URL<input type="url" id="cloud-url" placeholder="https://api.openai.com/v1" required></label>' +
-    '<label>模型 ID<input id="cloud-model" placeholder="服务商控制台显示的模型 ID" required></label>' +
-    '<label>API Key<input type="password" id="cloud-key" autocomplete="off" placeholder="粘贴服务商 API Key" required></label>' +
-    '<p>在服务商控制台创建 API Key，然后填写兼容 Chat Completions 的 HTTPS 地址和模型 ID。密钥只保留在当前页面内存中。</p></div>' +
+    '<p id="agent-target"></p><button type="button" id="agent-settings">设置或切换云端模型</button></div>' +
     '<div id="agent-prior"></div><div id="agent-output" class="agent-status" aria-live="polite"></div>' +
     '<details><summary>手动传递任务</summary><button type="button" id="agent-task">下载复核任务</button>' +
     '<label for="agent-json">将 Agent 的 JSON 结果粘贴到这里</label>' +
@@ -591,18 +715,17 @@ function syncAgentOptions() {
   control.value = selectedAgent;
   $("#agent-controls").hidden = !agents.length;
   $("#cloud-config").hidden = selectedAgent !== "cloud";
+  $("#agent-target").textContent = cloudLabel();
   $("#agent-destination").textContent = selectedAgent === "workbuddy"
     ? "提交偏差汇总和证据至 WorkBuddy。原始 Excel 和订单明细留在本机。"
-    : selectedAgent === "cloud" ? "点击分析后，会将偏差汇总和证据发送到你填写的服务商端点。" : "";
+    : selectedAgent === "cloud" ? "此处仅发送偏差汇总和证据。如需分析全部工作表，请在读入文件后展开「云端分析整本 Excel」。" : "";
 }
 
 function bindAgent(id) {
   clearTimeout(agentPoll);
   const start = $("#agent-start"), output = $("#agent-output"), error = $("#agent-error");
   const provider = $("#agent-provider");
-  $("#cloud-url").value = cloudConfig.url;
-  $("#cloud-model").value = cloudConfig.model;
-  $("#cloud-key").value = cloudConfig.api_key;
+  $("#agent-settings").onclick = openCloud;
   syncAgentOptions();
   provider.addEventListener("change", () => {
     selectedAgent = provider.value;
@@ -673,9 +796,7 @@ function bindAgent(id) {
     error.textContent = "";
     const job = {run_id: id, provider: provider.value};
     if (provider.value === "cloud") {
-      const inputs = ["#cloud-url", "#cloud-model", "#cloud-key"].map($);
-      if (!inputs.every((input) => input.reportValidity())) return;
-      cloudConfig = {url: inputs[0].value.trim(), model: inputs[1].value.trim(), api_key: inputs[2].value.trim()};
+      if (!cloudConfig) { openCloud(); return; }
       job.cloud = cloudConfig;
     }
     start.disabled = true;
@@ -935,7 +1056,8 @@ $("#import-form").addEventListener("submit", async (event) => {
   button.disabled = true;
   button.textContent = "读入中…";
   try {
-    showInput(await api("/api/import", {path: $("#path").value, model: useModel, document: $("#doc-text").value}), useModel);
+    showInput(await api("/api/import", {path: $("#path").value, model: useModel, document: $("#doc-text").value,
+      ...(useModel && cloudConfig ? {cloud: cloudConfig} : {})}), useModel);
     $("#run-error").textContent = "";
     $("#import-dialog").close();
   } catch (error) {
@@ -985,6 +1107,7 @@ $("#run").addEventListener("click", async () => {
   try {
     const payload = {path: imported.path, document: imported.document, version: imported.version, model: imported.model,
       mode: $("#mode").value, rules, baseline_path: baselinePath, top_n: $("#top-n").valueAsNumber};
+    if (imported.model && cloudConfig) payload.cloud = cloudConfig;
     if (payload.mode === "excel") {
       payload.report_sql = Object.fromEntries([...document.querySelectorAll("[data-business]")]
         .filter((input) => input.value.trim()).map((input) => [input.dataset.business, input.value]));
@@ -1011,8 +1134,9 @@ api("/api/config").then((config) => {
   definitions = Object.fromEntries(config.metrics.map((item) => [item.key, item]));
   $("#add").disabled = false;
   refreshHistory();
-  $("#model-option").hidden = !config.model;
+  serverModel = config.model;
   agents = Array.isArray(config.agents) ? config.agents : [];
+  updateCloud(cloudConfig);
   lastPath = config.last_path || lastPath;
   if (lastPath) {
     $("#resume-label").textContent = "上次读入";

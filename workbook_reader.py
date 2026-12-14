@@ -58,10 +58,10 @@ class BinaryWorkbook:
 
 
 @contextmanager
-def open_workbook(path):
+def open_workbook(path, *, data_only=True):
     if path.suffix.lower() in XML_FORMATS:
         try:
-            with closing(load_workbook(path, read_only=True, data_only=True, keep_links=False)) as book:
+            with closing(load_workbook(path, read_only=True, data_only=data_only, keep_links=False)) as book:
                 yield book
         except (BadZipFile, InvalidFileException) as error:
             raise ValueError("Excel 文件无法读取。请确认文件完整、可打开，并已解除打开密码。") from error

@@ -21,6 +21,7 @@ import audit
 import definition_checks
 import report_md
 import agent_adapters
+import cloud_workbook
 import agent_review
 import excel_export
 import model
@@ -41,7 +42,7 @@ APP_BUILD = audit.fingerprint([
     *(body.hex() for body, _ in STATIC.values()),
     *((ROOT / file).read_bytes().hex() for file in (
         "server.py", "audit.py", "metrics.json", "metric_registry.py", "definition_checks.py", "report_md.py", "workbook_layout.py", "agent_review.py",
-        "agent_adapters.py", "evidence.py", "excel_export.py", "model.py", "workbook_reader.py", "workbook_profile.py",
+        "agent_adapters.py", "cloud_workbook.py", "evidence.py", "excel_export.py", "model.py", "workbook_reader.py", "workbook_profile.py",
     )),
 ])
 LABELS = {key: values[0] for key, values in audit.METRICS.items()}
@@ -426,11 +427,18 @@ class Dashboard(BaseHTTPRequestHandler):
             if not 0 < length <= limit:
                 raise ValueError("请求长度有误。")
             payload = json.loads(self.rfile.read(length))
+            if self.path == "/api/cloud/settings":
+                endpoint, name, _ = agent_adapters.cloud_settings(payload)
+                self.send_json({"endpoint": endpoint, "model": name})
+                return
             if self.path in {"/api/export", "/api/agent/run", "/api/agent/import", "/api/agent/decision", "/api/verdict"}:
                 self.report_action(payload)
                 return
             if not isinstance(payload, dict) or not isinstance(payload.get("path"), str):
                 raise ValueError("请填写 Excel 路径。")
+            if self.path in ("/api/cloud/preview", "/api/cloud/analyze"):
+                self.send_json(cloud_workbook.process(payload, send=self.path == "/api/cloud/analyze"))
+                return
             if self.path == "/api/headers":
                 self.send_json({"headers": audit.read_header(payload["path"], payload.get("sheet"), payload.get("row"))})
                 return
@@ -443,7 +451,8 @@ class Dashboard(BaseHTTPRequestHandler):
             workbook = audit.load_input(payload["path"], payload.get("mapping"))
             definition_checks.supplement(workbook, payload.get("document", ""), audit.DEFINITIONS)
             enabled = payload.get("model") is True
-            if enabled and not model.configured():
+            cloud = agent_adapters.cloud_settings(payload["cloud"]) if enabled and "cloud" in payload else None
+            if enabled and not cloud and not model.configured():
                 raise ValueError("请先配置模型，或取消使用模型。")
             if self.path == "/api/import":
                 last_file(self.server.history_path, workbook["path"])
@@ -452,7 +461,7 @@ class Dashboard(BaseHTTPRequestHandler):
                 rules = audit.proposals(workbook)
                 if enabled and saved.keys() != LABELS.keys():
                     try:
-                        rules = model.draft(workbook)
+                        rules = model.draft(workbook, cloud)
                     except ValueError:
                         draft_warning = "模型未能解析文档，已载入本地候选规则。请逐项核实。"
                 self.send_json({
@@ -484,7 +493,7 @@ class Dashboard(BaseHTTPRequestHandler):
             if baseline_path and mode == "simulation_base":
                 raise ValueError("自选基线需与 Excel 业务方报表或模拟变更版一起比较。")
             baseline = audit.load_baseline(baseline_path, workbook, payload["rules"]) if baseline_path else None
-            generator = model.sql_generator(workbook) if enabled else None
+            generator = model.sql_generator(workbook, cloud) if enabled else None
             top_n = payload.get("top_n", 20)
             result = audit.run_audit(workbook, payload["rules"], mode, generator, top_n=top_n,
                                      report_sql=payload.get("report_sql"))

@@ -174,6 +174,87 @@ def verify_cloud(base, run, history):
     assert any(item["id"] == "cloud" for item in fetch(base, "/api/config")["agents"])
 
 
+def verify_cloud_workbook(base, path, history):
+    import cloud_workbook
+    settings = {"url": "https://api.openai.com/v1", "model": "gpt-5.4-mini", "api_key": "test-key-ephemeral"}
+    query = {"path": str(path), "question": "核对各表的分组", "cloud": settings}
+    client = Mock()
+    sent = []
+
+    def respond(request, timeout):
+        assert request.full_url == settings["url"] + "/chat/completions"
+        assert request.get_header("Authorization") == "Bearer " + settings["api_key"]
+        assert settings["api_key"].encode() not in request.data and str(path).encode() not in request.data
+        data = json.loads(request.data)
+        assert data["model"] == settings["model"]
+        sent.append(json.loads(data["messages"][1]["content"]))
+        result = {"analysis": "完成核对"}
+        return BytesIO(audit.encode({"choices": [{"message": {"content": audit.encode(result)}}]}).encode())
+
+    def rejected(data):
+        try:
+            fetch(base, "/api/cloud/analyze", data)
+        except HTTPError as error:
+            assert error.code == 400
+            return
+        raise AssertionError("Unexpected upload")
+
+    client.open.side_effect = respond
+    with patch("agent_adapters.build_opener", return_value=client):
+        assert fetch(base, "/api/cloud/settings", settings)["model"] == settings["model"]
+        local = {**query, "cloud": {"url": settings["url"], "model": settings["model"]}}
+        preview = fetch(base, "/api/cloud/preview", local)
+        assert preview["batches"] > 1 and preview["calls"] == preview["batches"] + 1
+        data = {**query, "ticket": preview["ticket"], "confirmed": True}
+        rejected({**data, "confirmed": False})
+        rejected({**data, "cloud": {**settings, "url": "https://model.example/v1"}})
+        rejected(data)
+        with patch.object(cloud_workbook, "MAX_BATCHES", 1):
+            try:
+                fetch(base, "/api/cloud/preview", local)
+            except HTTPError as error:
+                assert error.code == 400
+            else:
+                raise AssertionError("Oversized input silently truncated")
+        data["ticket"] = fetch(base, "/api/cloud/preview", local)["ticket"]
+        assert not client.open.called
+        result = fetch(base, "/api/cloud/analyze", data)
+        rejected(data)
+        assert result["analysis"] == "完成核对" and result["calls"] == len(sent) == preview["calls"]
+        assert len(sent[-1]["summaries"]) == preview["batches"]
+        rows = Counter()
+        for item in sent[:-1]:
+            for sheet in item["sheets"]:
+                rows[sheet["sheet"]] += len(sheet["rows"])
+        with closing(load_workbook(path, read_only=True, data_only=False)) as book:
+            assert [s["name"] for s in preview["sheets"]] == book.sheetnames
+            for sheet in book:
+                sheet.reset_dimensions()
+                assert rows[sheet.title] == sum(any(v is not None for v in row)
+                                                for row in sheet.iter_rows(values_only=True))
+        assert max(rows.values()) > 1000
+        assert settings["api_key"].encode() not in history.read_bytes()
+        assert "完成核对".encode() not in history.read_bytes()
+
+    # The page configuration also works without server-side model environment variables.
+    workbook = audit.load_input(path)
+    defaults = audit.proposals(workbook)
+    sql = audit.compile_query("orders", defaults["orders"], workbook["months"])
+    with patch("model.run_adapter") as adapter:
+        adapter.side_effect = [defaults, {"sql": sql}]
+        params = {"path": str(path), "model": True, "cloud": settings,
+                  "document": "有效订单数：按订单号去重。核验页面配置。"}
+        opened = fetch(base, "/api/import", params)
+        result = fetch(base, "/api/run", {**params, "version": opened["version"], "mode": "excel",
+                                         "rules": {"orders": defaults["orders"]}})
+        assert result["metrics"]["orders"]["sql_checks"]["model"]["rule"]["different"] == 0
+        assert adapter.call_count == 2
+        for call in adapter.call_args_list:
+            assert call.args[1] == (settings["url"] + "/chat/completions", settings["model"], settings["api_key"])
+            assert not {"sources", "sheets", "rows", "report_sql"}.intersection(call.args[3])
+        assert settings["api_key"].encode() not in history.read_bytes()
+
+
 def verify_drilldowns(base, payload, actual, changed):
     rows = [r for m in actual["metrics"].values() for r in m["rows"]]
     details = [r["drilldown"] for r in rows]
@@ -527,6 +608,7 @@ def verify(path, history):
             verify_definition_checks(base, path, history)
             verify_agent_scope(actual, changed)
             verify_agent_decisions(base, actual, history)
+            verify_cloud_workbook(base, path, history)
         finally:
             server.shutdown()
             thread.join()

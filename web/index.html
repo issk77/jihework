@@ -11,7 +11,7 @@
   <header class="masthead">
     <div class="masthead-inner">
       <a class="brand" href="/"><span class="mark" aria-hidden="true">✓</span>指标口径稽核</a>
-      <nav aria-label="页面导航"><a href="#workspace">校验工作台</a><a href="#history">运行历史</a></nav>
+      <nav aria-label="页面导航"><button type="button" id="cloud-settings">云端模型设置</button><a href="#history">运行历史</a></nav>
     </div>
   </header>
   <main>
@@ -19,6 +19,22 @@
       <div><h1>指标稽核工作台</h1><p>从指标文档提取规则，核对报表、业务 SQL 与明细重算结果。</p></div>
       <button type="button" id="add" class="primary"><span aria-hidden="true">＋</span> 添加文件</button>
     </section>
+    <dialog id="cloud-dialog" aria-labelledby="cloud-title">
+      <form id="cloud-form" autocomplete="off">
+        <h2 id="cloud-title">云端模型设置</h2>
+        <label>服务商<select id="cloud-vendor">
+          <option value="gpt">OpenAI · GPT</option><option value="custom">其他兼容服务</option>
+        </select></label>
+        <label>API Base URL<input type="url" id="cloud-url" maxlength="2048" required></label>
+        <label>模型 ID<input id="cloud-model" maxlength="200" required></label>
+        <label>API Key<input type="password" id="cloud-key" autocomplete="off" required></label>
+        <p>支持 Chat Completions 和 JSON 输出。请核对服务商域名后填写其密钥。更换地址将清空密钥。配置仅在本页有效，刷新后清除。</p>
+        <p id="cloud-error" class="form-error" role="alert"></p>
+        <div class="actions"><button type="button" id="cloud-clear">清除设置</button>
+          <button type="button" id="cloud-cancel">取消</button>
+          <button type="submit" class="primary">应用到本页</button></div>
+      </form>
+    </dialog>
     <dialog id="import-dialog">
       <form id="import-form">
         <h2>添加数据与口径</h2>
@@ -31,7 +47,7 @@
           <textarea id="doc-text" aria-label="口径说明" rows="6" maxlength="16000" placeholder="月份归属：按下单时间归属&#10;GMV：不含运费，扣除优惠和截至月末的退款&#10;有效订单数：按订单号去重"></textarea>
           <p>支持 GMV、有效订单数、下单转化率、销量、月份归属和品类。</p>
         </details>
-        <label id="model-option" class="check" hidden><input type="checkbox" id="model">使用模型解析口径和生成 SQL（会发送口径文档和字段结构）</label>
+        <label id="model-option" class="check" hidden><input type="checkbox" id="model"><span>使用模型解析口径和生成 SQL（会发送口径文档、规则和字段结构）<br><span id="model-target"></span></span></label>
         <p class="form-error" id="import-error" role="alert"></p>
         <div class="actions"><button type="button" id="cancel-import">取消</button><button class="primary" type="submit" id="import-submit">读入 Excel</button></div>
       </form>
@@ -51,6 +67,20 @@
       </div>
     </section>
     <section class="panel" id="input-section" hidden></section>
+    <details class="panel" id="whole-book" hidden>
+      <summary>云端分析整本 Excel · 可选</summary>
+      <div class="section-title"><p id="whole-target"></p><button id="whole-settings" type="button">切换模型</button></div>
+      <label>希望模型分析什么？<textarea id="whole-question" rows="2" maxlength="1500">分析各工作表的业务含义，检查指标口径、重复计数和异常数据，并列出证据与核对建议。</textarea></label>
+      <p>发送全部工作表的非空行，包含隐藏表、未映射表、标识符和可能的敏感内容，不做脱敏。现代 Excel 还包括单元格公式和已有缓存值。不会上传文件附件、宏、图片、批注或本机路径。</p>
+      <button id="whole-preview" type="button">本机预览发送范围</button>
+      <div id="whole-confirm" hidden>
+        <div id="whole-manifest"></div>
+        <label class="check"><input type="checkbox" id="whole-agree">我有权分享这些数据，确认将全部工作表内容发送至上述服务商并承担 API 费用。</label>
+        <button class="primary" id="whole-send" type="button" disabled>确认发送并分析</button>
+      </div>
+      <p id="whole-status" role="status"></p>
+      <div id="whole-result" hidden><h3>云端分析结果 · 仅当前页面</h3><p id="whole-source"></p><div id="whole-answer"></div></div>
+    </details>
     <section class="panel" id="rules-section" hidden>
       <div class="section-title"><div><h2>确认口径</h2><p id="rules-note">核对原文，勾选本次运行的指标。</p></div></div>
       <div id="rule-list" class="rule-list"></div>
