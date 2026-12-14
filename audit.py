@@ -11,7 +11,7 @@ import sqlite3
 
 from openpyxl.utils import get_column_letter
 import definition_checks
-from metric_registry import REGISTRY_FILE, REGISTRY, DEFINITIONS
+from metric_registry import REGISTRY_FILE, REGISTRY, DEFINITIONS, REPORTS
 import workbook_layout as layout
 from workbook_reader import excel_path, open_workbook
 
@@ -27,9 +27,7 @@ if ({name for name, _ in SOURCES.values()} != {"products", "orders", "items", "r
         or any(not field.isidentifier() or kind not in {"TEXT", "INTEGER", "REAL"}
                for _, columns in SOURCES.values() for field, kind in columns.items())):
     raise ValueError("metrics.json 含不支持的源表、字段名或类型。")
-REPORTS = {}
-for definition in DEFINITIONS.values():
-    REPORTS.setdefault(definition["report"], [definition["grain"]]).append(definition["column"])
+DEFAULTS = REGISTRY["defaults"]
 ROLE_FIELDS = {**{role: tuple(columns) for role, (_, columns) in SOURCES.items()},
                **REPORTS, "09": layout.DOCUMENT}
 DATE_FIELDS = set(REGISTRY["date_fields"])
@@ -204,71 +202,66 @@ def evidence(workbook, metric):
     return {key: workbook["documents"][key] for key in (document, *extra) if key in workbook["documents"]}
 
 
+def has_columns(workbook, required):
+    return all(fields_present(workbook, role, fields) for role, fields in required.items())
+
+
 def proposals(workbook):
-    documents = workbook["documents"]
-    text = {key: row["text"] for key, row in documents.items()}
-    month_field = next((
-        field for field in ("下单时间", "支付时间") if fields_present(workbook, "03", [field])
-    ), None)
-    states_field = list(SOURCES["03"][1]).index("订单状态")
-    source_states = sorted({str(row[states_field]) for row in workbook["sources"].get("orders", []) if row[states_field]})
-    states = [state for state in source_states if state in text.get("有效订单数", "")]
-    if not states:
-        states = [state for state in source_states
-                  if state.casefold() in {"已支付", "已收货", "已完成", "paid", "fulfilled", "completed"}]
-    success_field = list(SOURCES["06"][1]).index("会话结果")
-    source_results = sorted({str(row[success_field]) for row in workbook["sources"].get("sessions", []) if row[success_field]})
-    success = next((name for name in source_results
-                    if name in text.get("下单转化率", "") and ("成功" in name or "success" in name.casefold())), None)
-    if success is None:
-        success = next((name for name in source_results
-                        if name.casefold() in {"下单成功", "success", "converted", "order_success"}), None)
-    order = {
-        "time_field": month_field, "states": states,
-        "deduplicate": True,
-    }
-    draft = {
-        "gmv": {
-            **order, "deduct_discount": fields_present(workbook, "03", ["优惠金额"]),
-            "include_shipping": False,
-            "refund_cutoff": "month_end" if "退款金额" in text.get("GMV", "") else None,
-        },
-        "orders": order,
-        "conversion": {
-            "deduplicate": True, "success": success, "all_sessions": True,
-        },
-        "units": {**order, "category_source": (
-            "products" if fields_present(workbook, "02", ["product_id", "品类"]) else
-            "items" if fields_present(workbook, "04", ["品类"]) else None
-        )},
-    }
-    for metric, rule in draft.items():
-        found = definition_checks.extract(metric, evidence(workbook, metric), DEFINITIONS[metric]["document"])
-        for field, item in found.items():
+    text = {key: row["text"] for key, row in workbook["documents"].items()}
+    defaults = {}
+    for key, setting in DEFAULTS.items():
+        if not isinstance(setting, dict):
+            defaults[key] = setting
+        elif key == "time_field":
+            defaults[key] = next((field for field in FIELDS[key]["options"]
+                                  if fields_present(workbook, setting["role"], [field])), None)
+        elif key in ("states", "success"):
+            table, columns = SOURCES[setting["role"]]
+            index = list(columns).index(setting["column"])
+            values = sorted({str(row[index]) for row in workbook["sources"].get(table, []) if row[index]})
+            document = text.get(setting["document"], "")
+            matches = [v for v in values if v in document and
+                       any(word in v.casefold() for word in setting.get("keywords", [""]))]
+            choices = matches or [v for v in values if v.casefold() in setting["fallback"]]
+            defaults[key] = choices if FIELDS[key]["type"] == "list" else next(iter(choices), None)
+        elif key == "category_source":
+            defaults[key] = next((name for name, required in setting.items()
+                                  if has_columns(workbook, required)), None)
+        elif "present" in setting:
+            defaults[key] = has_columns(workbook, setting["present"])
+    draft = {}
+    for metric, spec in DEFINITIONS.items():
+        rule = draft[metric] = {}
+        found = definition_checks.extract(metric, evidence(workbook, metric), spec["document"])
+        for field in spec["rule_fields"]:
+            item = found[field]
             if item["state"] != "未识别":
                 rule[field] = item["value"]
+            elif field in defaults:
+                rule[field] = defaults[field]
+            else:
+                setting = DEFAULTS[field]
+                rule[field] = setting["value"] if setting["contains"] in text.get(spec["document"], "") else None
     return draft
 
 
 def validate_rules(metric, rule):
     if not isinstance(rule, dict) or rule.keys() != set(DEFINITIONS[metric]["rule_fields"]):
         raise ValueError(f"{METRICS[metric][0]} 的口径字段不完整。")
-    for key in rule:
-        if FIELDS[key]["type"] == "boolean" and type(rule[key]) is not bool:
-            raise ValueError(f"请确认 {key} 的取值。")
-    if metric == "conversion":
-        if not rule["all_sessions"] or not isinstance(rule["success"], str) or not rule["success"].strip():
-            raise ValueError("请确认下单成功标记。首版转化率使用全部会话作分母。")
-        return
-    if rule["time_field"] not in {"下单时间", "支付时间"}:
-        raise ValueError("请选择下单时间或支付时间。")
-    if (not isinstance(rule["states"], list) or not rule["states"]
-            or any(not isinstance(state, str) or not state.strip() for state in rule["states"])):
-        raise ValueError("请确认参与计算的订单状态。")
-    if metric == "gmv" and rule["refund_cutoff"] not in {"month_end", "snapshot", "none"}:
-        raise ValueError("请选择退款截止规则。")
-    if metric == "units" and rule["category_source"] not in {"products", "items"}:
-        raise ValueError("请选择商品表或明细表作为品类来源。")
+    for key, value in rule.items():
+        field = FIELDS[key]
+        if field["type"] == "boolean":
+            valid = type(value) is bool and value == field.get("must_be", value)
+        elif field["type"] == "list":
+            valid = isinstance(value, list) and value and all(isinstance(v, str) and v.strip() for v in value)
+        else:
+            valid = isinstance(value, str) and value.strip() and (
+                "options" not in field or value in field["options"])
+        # This field is interpolated as an identifier by compile_query.
+        if key == "time_field" and valid:
+            valid = value in SOURCES[DEFAULTS[key]["role"]][1] and value in DATE_FIELDS
+        if not valid:
+            raise ValueError(f"请确认{field['label']}的取值。")
 
 
 def quote(value):
@@ -530,31 +523,23 @@ def data_risks(db, workbook):
 def source_requirements(workbook, metric, rule):
     configured = rule is not None
     rule = rule or {}
-    specs = {role: list(fields) for role, fields in DEFINITIONS[metric]["required"].items()}
-    if "03" in specs:
-        date = rule.get("time_field")
-        if date:
-            specs["03"].append(date)
-        elif not any(fields_present(workbook, "03", [field]) for field in ("下单时间", "支付时间")):
-            return "订单主表缺少下单时间或支付时间。"
-        if metric == "gmv":
-            if rule.get("deduct_discount"):
-                specs["03"].append("优惠金额")
-            if rule.get("include_shipping"):
-                specs["03"].append("运费")
-            if configured and rule.get("refund_cutoff") != "none":
-                specs["05"] = ["order_id", "退款金额"]
-                if rule["refund_cutoff"] == "month_end":
-                    specs["05"].append("退款时间")
-        if metric == "units":
-            standard = fields_present(workbook, "04", ("product_id",)) and fields_present(
-                workbook, "02", ("product_id", "品类")
-            )
-            if rule.get("category_source") == "products" or not configured and standard:
-                specs["04"].append("product_id")
-                specs["02"] = ["product_id", "品类"]
-            else:
-                specs["04"].append("品类")
+    definition = DEFINITIONS[metric]
+    specs = {role: list(fields) for role, fields in definition["required"].items()}
+    if "time_field" in definition["rule_fields"]:
+        role = DEFAULTS["time_field"]["role"]
+        options = FIELDS["time_field"]["options"]
+        if date := rule.get("time_field"):
+            specs[role].append(date)
+        elif not any(fields_present(workbook, role, [field]) for field in options):
+            return f"{layout.LABELS[role]}缺少{'或'.join(options)}。"
+    for key, choices in definition.get("conditional_required", {}).items():
+        choice = str(rule.get(key)).lower()
+        if not configured and key == "category_source":
+            # Readiness needs the join key on both sides. The proposal only checks the lookup table.
+            choice = next((name for name, required in choices.items() if has_columns(workbook, required)),
+                          next(reversed(choices)))
+        for role, fields in choices.get(choice, {}).items():
+            specs.setdefault(role, []).extend(fields)
     for role, fields in specs.items():
         present = workbook["layout"].get(role, {}).get("fields", {})
         if not present:
@@ -562,7 +547,7 @@ def source_requirements(workbook, metric, rule):
         if missing := [field for field in fields if field not in present]:
             return f"{layout.LABELS[role]}缺少 { '、'.join(missing) }。"
         table = SOURCES[role][0]
-        if not workbook["sources"].get(table) and role != "05":
+        if not workbook["sources"].get(table) and not REGISTRY["sources"][role].get("allow_empty"):
             return f"{layout.LABELS[role]}没有数据行。"
     if not workbook["months"]:
         return "没有识别到有效的报表月份或明细日期。"

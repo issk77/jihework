@@ -4,8 +4,10 @@ from datetime import date, datetime
 import re
 import unicodedata
 
+from metric_registry import REGISTRY, REPORTS
 
-DOCUMENT = ("指标名称", "业务定义", "计算规则", "备注 / 口径说明")
+
+DOCUMENT = tuple(REGISTRY["document_columns"])
 LABELS = {
     "02": "商品表", "03": "订单主表", "04": "订单明细", "05": "退款记录",
     "06": "会话表", "07": "月度报表", "08": "品类报表", "09": "指标口径",
@@ -39,9 +41,9 @@ ALIASES = {
     "备注 / 口径说明": ("备注", "口径说明", "notes", "remark"),
 }
 SIGNATURES = {
-    "02": ("product_id", "品类"), "03": ("order_id", "订单状态"), "04": ("order_id", "数量"),
-    "05": ("order_id", "退款时间", "退款金额"), "06": ("session_id", "会话时间", "会话结果"),
-    "07": ("月份",), "08": ("品类", "销量(件)"), "09": ("指标名称", "计算规则"),
+    **{role: tuple(spec.get("signature", spec["columns"])) for role, spec in REGISTRY["sources"].items()},
+    **{role: tuple(columns) if len(columns) == 2 else (columns[0],) for role, columns in REPORTS.items()},
+    "09": tuple(REGISTRY["document_signature"]),
 }
 PREVIEW_ROWS = 12
 ROLE_NAMES = {
@@ -100,9 +102,10 @@ def infer(catalog, fields_by_role):
                 names = {header_key(value) for value in headers if value is not None}
                 if role == "02" and ("orderid" in names or "订单号" in names or "订单id" in names):
                     continue
-                if role == "03" and not {"下单时间", "支付时间"} & fields_map.keys():
+                if role == REGISTRY["defaults"]["time_field"]["role"] and not (
+                        REGISTRY["fields"]["time_field"]["options"].keys() & fields_map.keys()):
                     continue
-                if role == "07" and len(fields_map) < 2:
+                if role in REPORTS and len(fields_map) < 2:
                     continue
                 score = len(fields_map)
                 if sheet["name"].startswith(role + "_"):

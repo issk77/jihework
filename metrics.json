@@ -3,6 +3,7 @@
     "02": {"table": "products", "columns": {"product_id": "TEXT", "品类": "TEXT"}},
     "03": {
       "table": "orders",
+      "signature": ["order_id", "订单状态"],
       "columns": {
         "order_id": "TEXT",
         "下单时间": "TEXT",
@@ -15,15 +16,33 @@
     },
     "04": {
       "table": "items",
+      "signature": ["order_id", "数量"],
       "columns": {"order_id": "TEXT", "product_id": "TEXT", "品类": "TEXT", "数量": "INTEGER", "行金额": "REAL"}
     },
     "05": {
       "table": "refunds",
+      "signature": ["order_id", "退款时间", "退款金额"],
+      "allow_empty": true,
       "columns": {"refund_id": "TEXT", "order_id": "TEXT", "退款时间": "TEXT", "退款金额": "REAL"}
     },
     "06": {"table": "sessions", "columns": {"session_id": "TEXT", "会话时间": "TEXT", "会话结果": "TEXT"}}
   },
   "date_fields": ["下单时间", "会话时间", "支付时间", "退款时间"],
+  "document_columns": ["指标名称", "业务定义", "计算规则", "备注 / 口径说明"],
+  "document_signature": ["指标名称", "计算规则"],
+  "defaults": {
+    "time_field": {"role": "03"},
+    "states": {"role": "03", "column": "订单状态", "document": "有效订单数",
+               "fallback": ["已支付", "已收货", "已完成", "paid", "fulfilled", "completed"]},
+    "deduplicate": true,
+    "deduct_discount": {"present": {"03": ["优惠金额"]}},
+    "include_shipping": false,
+    "refund_cutoff": {"contains": "退款金额", "value": "month_end"},
+    "success": {"role": "06", "column": "会话结果", "document": "下单转化率",
+                "keywords": ["成功", "success"], "fallback": ["下单成功", "success", "converted", "order_success"]},
+    "all_sessions": true,
+    "category_source": {"products": {"02": ["product_id", "品类"]}, "items": {"04": ["品类"]}}
+  },
   "fields": {
     "time_field": {"label": "月份归属", "type": "string", "options": {"下单时间": "下单时间", "支付时间": "支付时间"}},
     "states": {"label": "有效状态（用顿号分隔）", "type": "list"},
@@ -36,7 +55,7 @@
       "options": {"month_end": "下单所属月月末", "snapshot": "当前工作簿全部退款", "none": "无需扣除"}
     },
     "success": {"label": "成功会话标记", "type": "string"},
-    "all_sessions": {"label": "分母包含所有会话", "type": "boolean", "options": {"true": "是", "false": "否"}},
+    "all_sessions": {"label": "分母包含所有会话", "type": "boolean", "must_be": true, "options": {"true": "是", "false": "否"}},
     "category_source": {"label": "品类来源", "type": "string", "options": {"products": "标准商品表", "items": "订单明细表"}}
   },
   "metrics": {
@@ -52,6 +71,12 @@
       "tolerance": {"absolute": 0, "relative": 0},
       "materiality": 0,
       "required": {"03": ["order_id", "订单状态", "商品金额"]},
+      "conditional_required": {
+        "deduct_discount": {"true": {"03": ["优惠金额"]}},
+        "include_shipping": {"true": {"03": ["运费"]}},
+        "refund_cutoff": {"snapshot": {"05": ["order_id", "退款金额"]},
+                          "month_end": {"05": ["order_id", "退款金额", "退款时间"]}}
+      },
       "rule_fields": ["time_field", "states", "deduplicate", "deduct_discount", "include_shipping", "refund_cutoff"],
       "candidates": [
         {"title": "按支付月归属", "changes": {"time_field": "支付时间"}, "additional_success": []},
@@ -110,6 +135,10 @@
       "tolerance": {"absolute": 0, "relative": 0},
       "materiality": 0,
       "required": {"03": ["order_id", "订单状态"], "04": ["order_id", "数量"]},
+      "conditional_required": {
+        "category_source": {"products": {"04": ["product_id"], "02": ["product_id", "品类"]},
+                            "items": {"04": ["品类"]}}
+      },
       "rule_fields": ["time_field", "states", "deduplicate", "category_source"],
       "candidates": [{"title": "按明细原始品类汇总", "changes": {"category_source": "items"}, "additional_success": []}],
       "evidence_hint": "按商品 ID 核对标准品类映射和成交订单范围。",
