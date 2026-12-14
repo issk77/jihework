@@ -365,7 +365,8 @@ class Dashboard(BaseHTTPRequestHandler):
                 self.send_json(get_history(self.server.history_path))
             elif path.startswith("/api/markdown/") and path.rsplit("/", 1)[-1].isdigit():
                 run = get_history(self.server.history_path, int(path.rsplit("/", 1)[-1]))
-                self.send_content(report_md.render(run).encode("utf-8"), "text/markdown; charset=utf-8",
+                review = agent_review.review_state(self.server.history_path, run)
+                self.send_content(report_md.render(run, review).encode("utf-8"), "text/markdown; charset=utf-8",
                                   filename=f"audit-{run['id']}.md")
             elif path.startswith("/api/history/") and path.rsplit("/", 1)[-1].isdigit():
                 self.send_json(get_history(self.server.history_path, int(path.rsplit("/", 1)[-1])))
@@ -374,7 +375,7 @@ class Dashboard(BaseHTTPRequestHandler):
                 if path.startswith("/api/agent/task/"):
                     self.send_json({"prompt": agent_review.INSTRUCTION + "\n\n" + audit.encode(agent_review.task(run))})
                 elif path.startswith("/api/agent/status/"):
-                    state = agent_review.lookup(self.server.history_path, run["id"])
+                    state = agent_review.review_state(self.server.history_path, run)
                     if state["status"] == "done":
                         state["evidence_states"] = {item["id"]: item["state"] for item in agent_review.task(run)["evidence"]}
                     self.send_json(state)
@@ -399,7 +400,7 @@ class Dashboard(BaseHTTPRequestHandler):
             if not 0 < length <= limit:
                 raise ValueError("请求长度有误。")
             payload = json.loads(self.rfile.read(length))
-            if self.path in {"/api/export", "/api/agent/run", "/api/agent/import", "/api/verdict"}:
+            if self.path in {"/api/export", "/api/agent/run", "/api/agent/import", "/api/agent/decision", "/api/verdict"}:
                 self.report_action(payload)
                 return
             if not isinstance(payload, dict) or not isinstance(payload.get("path"), str):
@@ -477,14 +478,18 @@ class Dashboard(BaseHTTPRequestHandler):
         if self.path == "/api/verdict":
             self.send_json(save_verdict(history, run, payload))
         elif self.path == "/api/export":
-            review = agent_review.lookup(history, run["id"])
+            review = agent_review.review_state(history, run)
             content = excel_export.build_export(run, payload.get("selection"), review)
             self.send_content(content, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                               filename=f"audit-filtered-{run['id']}.xlsx")
         elif self.path == "/api/agent/run":
             self.send_json(agent_review.start(history, agent_review.task(run), payload.get("provider"), payload.get("cloud")))
         else:
-            self.send_json(agent_review.save(history, run["id"], payload.get("result"), agent_review.task(run)))
+            if self.path == "/api/agent/decision":
+                agent_review.decide(history, run, payload)
+            else:
+                agent_review.save(history, run["id"], payload.get("result"), agent_review.task(run))
+            self.send_json(agent_review.review_state(history, run))
 
 
 def main():

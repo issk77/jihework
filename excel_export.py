@@ -12,10 +12,11 @@ from openpyxl.utils import get_column_letter
 
 from audit import DEFINITIONS, METRICS
 from evidence import collect
+import agent_review
 
 
 HEADERS = ("指标", "分组", "状态", "报表值", "重算值", "差额（报表减重算）", "原报表单元格", "证据状态", "可能原因与核对项",
-           "本次人工判定", "判定备注", "上次判定（仅供参考）")
+           "本次人工判定", "判定备注", "上次判定（仅供参考）", "指标结论（人工复核后）")
 FONT = "Helvetica Neue"
 INK = "233B50"
 RULE = Side(style="thin", color="C6D9E4")
@@ -97,7 +98,8 @@ def build_export(run, selection, review=None):
     rows = selected_rows(run, selection)
     evidence = collect(run)
     evidence_ids = set()
-    widths = (16, 16, 17, 16, 16, 22, 39, 19, 52, 18, 36, 40)
+    widths = (16, 16, 17, 16, 16, 22, 39, 19, 52, 18, 36, 40, 48)
+    accepted = agent_review.approved(review)
     with BytesIO() as output, closing(Workbook()) as book:
         sheet = book.active
         sheet.title = "筛查结果"
@@ -117,8 +119,9 @@ def build_export(run, selection, review=None):
                 METRICS[metric][0], row["bucket"], row["status"], row["reported"], row["expected"], difference,
                 "\n".join(row["cells"]), states, reasons, current.get("verdict"), current.get("note"),
                 f"#{previous['run_id']} {previous['verdict']} {previous['note']}" if previous else None,
+                accepted.get(metric),
             ), widths, DEFINITIONS[metric]["excel_format"])
-        sheet.auto_filter.ref = f"B7:M{7 + len(rows)}"
+        sheet.auto_filter.ref = f"B7:N{7 + len(rows)}"
         if any(row.get("drilldown") for _, row in rows):
             details = book.create_sheet("偏差下钻")
             detail_widths = (16, 16, 14, 30, 18, 22, 50)
@@ -147,7 +150,8 @@ def build_export(run, selection, review=None):
                 add_row(refs, index, (item["id"], METRICS[item["metric"]][0], item["state"], item["title"],
                                      item["note"], item["sql"]), ref_widths)
             refs.auto_filter.ref = f"B7:G{7 + len(chosen)}"
-        items = [item for item in (review or {}).get("items", []) if set(item["evidence_ids"]) & evidence_ids]
+        items = [item for item in (review or {}).get("items", [])
+                 if item.get("review", {}).get("decision") != "驳回" and set(item["evidence_ids"]) & evidence_ids]
         if items:
             summary = book.create_sheet("Agent复核")
             widths = (18, 36, 48, 44)

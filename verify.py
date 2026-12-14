@@ -410,6 +410,45 @@ def verify_agent_scope(actual, changed):
         raise AssertionError("Invalid agent item accepted")
 
 
+def verify_agent_decisions(base, actual, history):
+    run_id = actual["id"]
+    current = fetch(base, f"/api/history/{run_id}")
+    task = agent_review.task(current)
+    evidence = next(i for i in task["evidence"] if i["metric"] == "orders")
+    post = {"run_id": run_id, "task_id": task["task_id"]}
+    item = {"metric": "orders", "assessment": "待比对订单过滤范围", "next_check": "核查订单状态",
+            "evidence_ids": [evidence["id"]]}
+    fetch(base, "/api/agent/import", {"run_id": run_id, "result": {**post, "items": [item]}})
+    data = {**post, "metric": "orders", "original_assessment": item["assessment"]}
+    with closing(sqlite3.connect(history)) as db:
+        raw = db.execute("SELECT * FROM agent_reviews WHERE run_id=?", (run_id,)).fetchone()
+        for override in ({"final_assessment": ""}, {"task_id": "stale"}, {"final_assessment": item["assessment"]}):
+            try:
+                fetch(base, "/api/agent/decision", {**data, "decision": "修改后采纳", "final_assessment": "新文本", **override})
+            except HTTPError as error:
+                assert error.code == 400
+            else:
+                raise AssertionError("Invalid decision accepted")
+        for decision, final in (("采纳", item["assessment"]), ("修改后采纳", "已比对状态集合"), ("驳回", "")):
+            state = fetch(base, "/api/agent/decision", {**data, "decision": decision, "final_assessment": final})
+            assert state["items"][0]["review"]["final_assessment"] == final
+            with urlopen(base + f"/api/markdown/{run_id}") as response:
+                report = response.read().decode()
+                assert (final in report and "人工复核后" in report) if final else item["assessment"] not in report
+            bucket = actual["metrics"]["orders"]["rows"][0]["bucket"]
+            request = Request(base + "/api/export", headers={"Content-Type": "application/json"},
+                              data=audit.encode({"run_id": run_id, "selection": [["orders", bucket]]}).encode())
+            with urlopen(request) as response, closing(load_workbook(BytesIO(response.read()))) as book:
+                assert book["筛查结果"]["N8"].value == (final or None)
+                if not final:
+                    assert "Agent复核" not in book.sheetnames
+        assert db.execute("SELECT COUNT(*) FROM agent_decisions WHERE run_id=?", (run_id,)).fetchone()[0] == 1
+        assert db.execute("SELECT * FROM agent_reviews WHERE run_id=?", (run_id,)).fetchone() == raw
+    assert fetch(base, f"/api/history/{run_id}") == current
+    later = fetch(base, f"/api/agent/status/{run_id + 1}")
+    assert later["previous_decisions"]["orders"]["decision"] == "驳回" and not later.get("items")
+
+
 def verify(path, history):
     with ThreadingHTTPServer(("127.0.0.1", 0), Dashboard) as server:
         server.history_path = history
@@ -463,6 +502,7 @@ def verify(path, history):
             verify_drift(path, history)
             verify_definition_checks(base, path, history)
             verify_agent_scope(actual, changed)
+            verify_agent_decisions(base, actual, history)
         finally:
             server.shutdown()
             thread.join()

@@ -1,6 +1,7 @@
 """Bounded local agent jobs and a JSON handoff for other agents."""
 
 from contextlib import closing
+from datetime import datetime, timezone
 from decimal import Decimal
 import json
 import re
@@ -133,7 +134,7 @@ def validate(reply, payload):
         items.append({**data, "metric": metric, "evidence_ids": list(dict.fromkeys(keys))})
     if not items:
         raise ValueError("Agent 没有返回可整合的原因。")
-    return {"items": items}
+    return {"items": items, "task_id": payload["task_id"]}
 
 
 def connect(path):
@@ -142,6 +143,11 @@ def connect(path):
     db.execute("""CREATE TABLE IF NOT EXISTS agent_reviews (
         run_id INTEGER PRIMARY KEY, attempt TEXT NOT NULL, status TEXT NOT NULL,
         updated REAL NOT NULL, payload TEXT NOT NULL
+    )""")
+    db.execute("""CREATE TABLE IF NOT EXISTS agent_decisions (
+        run_id INTEGER NOT NULL, task_id TEXT NOT NULL, metric TEXT NOT NULL,
+        decision TEXT NOT NULL, original_assessment TEXT NOT NULL, final_assessment TEXT NOT NULL,
+        note TEXT NOT NULL, created TEXT NOT NULL, PRIMARY KEY (run_id, metric)
     )""")
     return db
 
@@ -154,6 +160,58 @@ def lookup(path, run_id):
     if row["status"] == "running" and time() - row["updated"] > LEASE:
         return {"status": "failed", "error": "任务超过等待时限，可以重新提交。"}
     return {"status": row["status"], **json.loads(row["payload"])}
+
+
+def review_state(path, run):
+    state = lookup(path, run["id"])
+    state["previous_decisions"] = {}
+    with closing(connect(path)) as db:
+        for row in db.execute("""SELECT d.metric, d.run_id, d.decision FROM agent_decisions d
+                JOIN runs r ON d.run_id=r.id WHERE d.run_id<? AND r.rule_hash=? ORDER BY d.run_id DESC""",
+                (run["id"], run["rule_hash"])):
+            if row["metric"] in run["rules"]:
+                state["previous_decisions"].setdefault(row["metric"], dict(row))
+        if state["status"] == "done":
+            state.setdefault("task_id", fingerprint(state["items"])[:16])
+            decisions = {row["metric"]: dict(row) for row in db.execute(
+                "SELECT * FROM agent_decisions WHERE run_id=? AND task_id=?", (run["id"], state["task_id"]))}
+            for item in state["items"]:
+                saved = decisions.get(item["metric"])
+                if saved and saved["original_assessment"] == item["assessment"]:
+                    item["review"] = saved
+    return state
+
+
+def decide(path, run, payload):
+    decision, metric = payload.get("decision"), payload.get("metric")
+    note, edited = payload.get("note", ""), payload.get("final_assessment", "")
+    if decision not in ("采纳", "修改后采纳", "驳回") or not isinstance(note, str) or len(note) > 1000:
+        raise ValueError("请选择复核动作，备注限 1000 字。")
+    with closing(connect(path)) as db, db:
+        db.execute("BEGIN IMMEDIATE")
+        row = db.execute("SELECT payload FROM agent_reviews WHERE run_id=? AND status='done'", (run["id"],)).fetchone()
+        result = json.loads(row["payload"]) if row else {}
+        items = result.get("items", [])
+        item = next((i for i in items if i["metric"] == metric), None)
+        task_id = result.get("task_id") or fingerprint(items)[:16]
+        if (not item or task_id != payload.get("task_id") or
+                item["assessment"] != payload.get("original_assessment")):
+            raise ValueError("Agent 结论已变化或不存在，请重新打开报告后复核。")
+        original = item["assessment"]
+        final = original if decision == "采纳" else ""
+        if decision == "修改后采纳":
+            if not isinstance(edited, str) or not 1 <= len(edited.strip()) <= 1000 or edited.strip() == original:
+                raise ValueError("请填写修改后的结论，限 1000 字。")
+            final = edited.strip()
+        db.execute("""INSERT OR REPLACE INTO agent_decisions
+            (run_id,task_id,metric,decision,original_assessment,final_assessment,note,created)
+            VALUES (?,?,?,?,?,?,?,?)""", (run["id"], task_id, metric, decision, original, final,
+                                         note.strip(), datetime.now(timezone.utc).isoformat(timespec="seconds")))
+
+
+def approved(review):
+    return {item["metric"]: item["review"]["final_assessment"] for item in (review or {}).get("items", [])
+            if item.get("review", {}).get("decision") in ("采纳", "修改后采纳")}
 
 
 def save(path, run_id, reply, payload):

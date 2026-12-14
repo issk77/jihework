@@ -568,7 +568,7 @@ function agentPanel() {
     '<label>模型 ID<input id="cloud-model" placeholder="服务商控制台显示的模型 ID" required></label>' +
     '<label>API Key<input type="password" id="cloud-key" autocomplete="off" placeholder="粘贴服务商 API Key" required></label>' +
     '<p>在服务商控制台创建 API Key，然后填写兼容 Chat Completions 的 HTTPS 地址和模型 ID。密钥只保留在当前页面内存中。</p></div>' +
-    '<div id="agent-output" class="agent-status" aria-live="polite"></div>' +
+    '<div id="agent-prior"></div><div id="agent-output" class="agent-status" aria-live="polite"></div>' +
     '<details><summary>手动传递任务</summary><button type="button" id="agent-task">下载复核任务</button>' +
     '<label for="agent-json">将 Agent 的 JSON 结果粘贴到这里</label>' +
     '<textarea id="agent-json" spellcheck="false"></textarea><button type="button" id="agent-import">整合到当前报告</button>' +
@@ -605,16 +605,51 @@ function bindAgent(id) {
     clearTimeout(agentPoll);
     start.disabled = state.status === "running";
     provider.disabled = state.status === "running";
+    $("#agent-prior").innerHTML = Object.values(state.previous_decisions || {}).map((d) =>
+      '<p class="mapping-note">' + esc(labels[d.metric]) + " · 上次对该指标结论的处理是" +
+      esc(d.decision) + "（#" + esc(d.run_id) + "，仅供参考）</p>").join("");
     if (state.status === "running") {
       output.textContent = (state.source || "Agent") + " 正在后台整理原因，可以继续使用看板。";
       agentPoll = setTimeout(refresh, 1700);
     } else if (state.status === "done") {
       output.innerHTML = '<p>复核来源 · ' + esc(state.source) + '</p>' +
-        state.items.map((item) => '<article class="agent-result"><strong>' + esc(labels[item.metric]) +
+        state.items.map((item, index) => '<article class="agent-result" data-index="' + index +
+        '" data-rejected="' + (item.review?.decision === "驳回") + '"><strong>' + esc(labels[item.metric]) +
         '</strong>' + (item.confidence ? ' · 置信度' + esc(item.confidence) : '') +
         '<p>' + esc(item.assessment) + '</p><p>优先核对 · ' + esc(item.next_check) +
         '</p><small>看板证据 · ' + esc(item.evidence_ids.map((id) =>
-          state.evidence_states?.[id] ? id + "（" + state.evidence_states[id] + "）" : id).join("、")) + '</small></article>').join("");
+          state.evidence_states?.[id] ? id + "（" + state.evidence_states[id] + "）" : id).join("、")) + '</small>' +
+        (item.review ? '<p><strong>' + (item.review.decision === "驳回" ? "已驳回" :
+          "人工复核后 · " + esc(item.review.decision)) + "</strong> " + esc(item.review.final_assessment) + "</p>" : "") +
+        '<div class="decision-editor"><label hidden>修改后的结论<textarea rows="3" maxlength="1000"></textarea></label>' +
+        '<input aria-label="复核备注" placeholder="复核备注（可选，仅本机保存）" maxlength="1000" value="' +
+        esc(item.review?.note) + '"><div class="agent-actions">' +
+        ["采纳", "修改后采纳", "驳回"].map((action) => '<button type="button" data-decision="' + action + '">' +
+          action + "</button>").join("") + '</div><p class="form-error" role="alert"></p></div></article>').join("");
+      output.onclick = async (event) => {
+        const button = event.target.closest("[data-decision]");
+        if (!button) return;
+        const article = button.closest(".agent-result");
+        const item = state.items[Number(article.dataset.index)];
+        const edited = article.querySelector("textarea");
+        const action = button.dataset.decision;
+        if (action === "修改后采纳" && edited.parentElement.hidden) {
+          edited.parentElement.hidden = false;
+          edited.value = item.review?.final_assessment || item.assessment;
+          button.textContent = "保存修改并采纳";
+          edited.focus();
+          return;
+        }
+        button.disabled = true;
+        try {
+          render(await api("/api/agent/decision", {run_id: id, task_id: state.task_id, metric: item.metric,
+            original_assessment: item.assessment, decision: action, final_assessment: edited.value,
+            note: article.querySelector("input").value}));
+        } catch (problem) {
+          article.querySelector(".form-error").textContent = problem.message;
+          button.disabled = false;
+        }
+      };
     } else if (state.status === "failed") {
       output.textContent = state.error;
     } else {
@@ -775,6 +810,7 @@ async function downloadReport() {
   content.querySelector(".filter-meta").remove();
   content.querySelectorAll("[data-cause]").forEach((button) => button.remove());
   const agent = content.querySelector("#agent-panel");
+  agent.querySelectorAll('[data-rejected="true"], .decision-editor, #agent-prior').forEach((node) => node.remove());
   if (agent.querySelector(".agent-result")) {
     agent.querySelector(".agent-actions").remove();
     agent.querySelector("#agent-destination").remove();

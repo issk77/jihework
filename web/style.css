@@ -157,6 +157,9 @@ td.number { white-space: nowrap; font-variant-numeric: tabular-nums; }
 @media (max-width: 520px) { .profile-controls { grid-template-columns: 1fr 1fr; } }
 .agent-result { border-left: 2px solid var(--line); padding: 3px 0 3px 11px; margin: 9px 0; }
 .agent-result small { color: var(--muted); }
+.decision-editor { display: grid; gap: 8px; max-width: 680px; margin-top: 10px; }
+.decision-editor textarea { padding: 8px; font: inherit; resize: vertical; }
+.agent-result[data-rejected="true"] { border-color: var(--red); }
 #agent-json { display: block; width: 100%; min-height: 105px; margin: 8px 0; font: 0.86rem monospace; padding: 9px; border: 1px solid var(--line); border-radius: 7px; }
 #history-details { margin: 0; }
 #history-details > summary { color: var(--ink); font-size: 1.25rem; }

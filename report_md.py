@@ -4,6 +4,7 @@ from html import escape
 import re
 
 import audit
+import agent_review
 import evidence
 
 
@@ -71,7 +72,7 @@ def clean(value):
     return re.sub(r"([\\|\x60*_\[\]#!])", r"\\\1", escape(" ".join(text.split()), quote=False))
 
 
-def render(run):
+def render(run, review=None):
     metrics = [(k, run["metrics"][k]) for k in audit.METRICS if k in run["rules"]]
     label = {k: m[0] for k, m in audit.METRICS.items()}
     lines = [f'# 指标口径稽核报告 · #{run["id"]}', "",
@@ -93,6 +94,9 @@ def render(run):
         summary.append((label[key], len(rows), len(wrong), metric.get("blocked") or
                         (largest["bucket"] + " · " + largest["difference"] if largest else "—")))
     table(["指标", "分组", "异常组", "最大绝对偏差所在组及有符号差额 / 未完成原因"], summary)
+    if accepted := agent_review.approved(review):
+        lines.extend(["## Agent 结论", ""])
+        table(["指标", "人工复核后"], [(label[key], text) for key, text in accepted.items()])
     lines.extend(["## 文档与代码核对", ""])
     checks = findings(run)
     if checks:
