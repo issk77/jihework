@@ -11,7 +11,8 @@ from time import time
 from uuid import uuid4
 
 from audit import METRICS, FIELDS, encode, fingerprint
-from agent_adapters import TIMEOUT, adapters, cloud_settings, run_adapter
+from agent_adapters import TIMEOUT, InvalidReply, adapters, cloud_settings, run_adapter
+from model_numbers import validate_numbers
 from evidence import collect
 
 
@@ -136,6 +137,10 @@ def validate(reply, payload):
         items.append({**data, "metric": metric, "evidence_ids": list(dict.fromkeys(keys))})
     if not items:
         raise ValueError("Agent 没有返回可整合的原因。")
+    # IDs identify a job or a reference. Their digits are not audit measurements.
+    source = {k: v for k, v in payload.items() if k not in ("run_id", "task_id")}
+    names = [payload["task_id"], *refs, *payload["metrics"], *(m.get("label") for m in payload["metrics"].values())]
+    validate_numbers(encode(source), (item[k] for item in items for k in ("assessment", "next_check")), names)
     return {"items": items, "task_id": payload["task_id"]}
 
 
@@ -224,15 +229,16 @@ def save(path, run_id, reply, payload):
     return {"status": "done", **result}
 
 
-def start(path, payload, provider=None, cloud=None):
-    available = adapters()
-    if provider is None:
-        provider = next(iter(available), None)
+def start(path, payload, provider="cloud", cloud=None):
     if provider == "cloud":
-        label, settings = "自定义云端模型", cloud_settings(cloud)
-    elif not isinstance(provider, str) or provider not in available:
-        raise ValueError("所选 Agent 未配置或不可用。请检查本机 Agent 设置。")
+        settings = cloud_settings(cloud)
+        label = "自定义云端模型"
+        if cloud.get("profile_id"):
+            label = "云端模型 · " + settings[1]
     else:
+        available = adapters()
+        if not isinstance(provider, str) or provider not in available:
+            raise ValueError("所选 Agent 未配置或不可用。请检查本机 Agent 设置。")
         label, settings = available[provider]
     if not any(m["eligible_count"] for m in payload["metrics"].values()):
         raise ValueError("这条运行记录没有需要归因的重要或阻断分组。")
@@ -246,10 +252,26 @@ def start(path, payload, provider=None, cloud=None):
         db.execute("INSERT OR REPLACE INTO agent_reviews VALUES (?, ?, 'running', ?, ?)",
                    (run_id, attempt, time(), encode({"source": label})))
 
+    def request(instruction):
+        reply = run_adapter(provider, settings, instruction, payload)
+        try:
+            return validate(reply, payload)
+        except ValueError as error:
+            raise InvalidReply(str(error)) from error
+
     def work():
         try:
-            reply = run_adapter(provider, settings, INSTRUCTION, payload)
-            result = {**validate(reply, payload), "source": label}
+            try:
+                checked = request(INSTRUCTION)
+            except (InvalidReply, json.JSONDecodeError) as error:
+                # Renew this job's lease before a second potentially long call.
+                with closing(connect(path)) as db, db:
+                    if not db.execute("UPDATE agent_reviews SET updated=? WHERE run_id=? AND attempt=?",
+                                      (time(), run_id, attempt)).rowcount:
+                        return
+                reason = str(error).rstrip("。")
+                checked = request(INSTRUCTION + f"\n上一次返回未通过校验：{reason}。只返回符合约定的 JSON，不要出现输入中没有的数字。")
+            result = {**checked, "source": label}
             status = "done"
         except ValueError as error:
             result = {"error": str(error), "source": label}

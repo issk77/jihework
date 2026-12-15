@@ -8,3 +8,5 @@ reports/
 .env
 .env.*
 ~$*.xls*
+metrics.json.lock*
+.metrics-*

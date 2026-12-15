@@ -64,11 +64,13 @@ def profiles(history):
         return public_profiles(db)
 
 
-def saved_key(db, config, *, allow_model_change=False):
+def saved_key(db, config, *, allow_model_change=False, require_active=False):
     profile_id = config.get("profile_id")
     row = db.execute("SELECT * FROM profiles WHERE profile_id=?", (profile_id,)).fetchone()
     if not row:
         raise ValueError("此配置已删除或更新，请重新选择云端模型。")
+    if require_active and not row["active"]:
+        raise ValueError("全局模型已切换或停用，请重新查看云端模型设置后再提交。")
     if config.get("url") != row["url"] or (not allow_model_change and config.get("model") != row["model"]):
         raise ValueError("服务地址或模型与已保存的配置不符，请重新选择。")
     return protect(row["encrypted_key"], profile_id, row["url"], row["model"], decrypt=True).decode("ascii")
@@ -79,7 +81,8 @@ def resolve(history, config, *, allow_model_change=False):
     if not isinstance(config, dict) or not config.get("profile_id") or config.get("api_key"):
         return config
     with closing(connect(history)) as db:
-        key = saved_key(db, config, allow_model_change=allow_model_change)
+        # Testing a saved profile is allowed before activating it.
+        key = saved_key(db, config, allow_model_change=allow_model_change, require_active=not allow_model_change)
     return {**config, "api_key": key}
 
 

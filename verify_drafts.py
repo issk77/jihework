@@ -1,0 +1,164 @@
+"""Run the draft API against a disposable copy, including a restart."""
+from concurrent.futures import ThreadPoolExecutor
+from http.server import ThreadingHTTPServer
+import json
+from pathlib import Path
+import shutil
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+from threading import Thread
+from unittest.mock import patch
+from urllib.error import HTTPError
+
+from openpyxl import Workbook
+
+
+def exercise():
+    import audit
+    import model
+    import server
+    from verify import fetch
+
+    path = Path("metrics.json")
+    original = path.read_bytes()
+    assert "unfinished" not in audit.METRICS
+    assert "unfinished" not in audit.metric_thresholds()
+    book = Workbook()
+    sheet = book.active
+    sheet.title = "订单主表"
+    sheet.append(["order_id", "下单时间", "订单状态", "商品金额"])
+    sheet.append(["a", "2026-01-01", "已支付", 10])
+    sheet.append(["b", "2026-02-01", "已支付", 999])
+    monthly = book.create_sheet("月报")
+    monthly.append(["月份", "测试金额", "有效订单数"])
+    monthly.append(["2026-01", 10, 1])
+    items = book.create_sheet("订单明细")
+    items.append(["order_id", "数量", "品类", "行金额"])
+    items.append(["a", 1, "食品", 10])
+    items.append(["b", 1, "食品", 999])
+    categories = book.create_sheet("品类报表")
+    categories.append(["品类", "测试品类额"])
+    categories.append(["食品", 10])
+    workbook = str(Path("fixture.xlsx").resolve())
+    book.save(workbook)
+    book.close()
+    payload = {"label": "测试月金额", "column": "测试金额", "grain": "月份", "description": "按下单时间统计已支付金额"}
+    response = {
+        "sql": "SELECT p.month AS bucket, SUM(o.商品金额) AS value FROM orders o JOIN audit_periods p "
+               "ON substr(o.下单时间,1,7)=p.month WHERE o.订单状态='已支付' GROUP BY bucket",
+        "review": {"time": "下单时间", "states": "已支付", "dedup": "不去重",
+                   "deductions": "不扣减", "formula": "商品金额（元）求和"}}
+    with ThreadingHTTPServer(("127.0.0.1", 0), server.Dashboard) as http:
+        http.history_path = Path("history.sqlite3")
+        thread = Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+
+        def call(endpoint, params=None):
+            return fetch(f"http://127.0.0.1:{http.server_port}", "/api/" + endpoint, params)
+
+        def reject(endpoint, params):
+            try:
+                call(endpoint, params)
+            except HTTPError as exc:
+                assert exc.code == 400 and json.load(exc)["error"]
+                assert path.read_bytes() == original
+                return
+            raise AssertionError("unexpected acceptance")
+
+        try:
+            assert "unfinished" not in call("config")["labels"]
+            imported = call("import", {"path": workbook})
+            run = {"path": workbook, "version": imported["version"], "mode": "excel"}
+            old = call("run", {**run, "rules": {"orders": imported["rules"]["orders"]}})
+            reject("run", {**run, "rules": {"unfinished": {}}})
+            with patch.object(model, "configured", return_value=True), patch.object(model, "ask") as ask:
+                ask.side_effect = TimeoutError()
+                reject("metrics/draft", payload)
+                ask.side_effect = None
+                for sql in ("DELETE FROM orders", "SELECT 1 AS bucket, 1 AS value",
+                            response["sql"].replace("o.商品金额", "o.不存在"),
+                            response["sql"].replace("=p.month", "=p.month OR 1"),
+                            response["sql"].replace("AS value", "AS wrong")):
+                    ask.return_value = {**response, "sql": sql}
+                    reject("metrics/draft", payload)
+                ask.return_value = response
+                draft = call("metrics/draft", payload)
+                assert draft["sql"] == response["sql"] and path.read_bytes() == original
+                assert payload["label"] not in call("config")["labels"].values()
+                confirmation = {"id": draft["id"], "confirmed": dict.fromkeys(draft["checks"], True)}
+                reject("metrics/approve", {**confirmation, "confirmed": {"sql": True}})
+                reject("metrics/approve", {**confirmation, "sql": "changed"})
+                with patch("metric_drafts.os.replace", side_effect=PermissionError()):
+                    reject("metrics/approve", confirmation)
+                assert not list(Path(".").glob(".metrics-*"))
+
+                def approve(_):
+                    try:
+                        return call("metrics/approve", confirmation)
+                    except HTTPError as exc:
+                        assert exc.code == 400
+                        return None
+
+                with ThreadPoolExecutor(2) as pool:
+                    answers = [item for item in pool.map(approve, range(2)) if item]
+                assert len(answers) == 1
+                key = answers[0]["key"]
+                assert Path(answers[0]["backup"]).read_bytes() == original
+                assert json.loads(path.read_bytes())["metrics"][key]["status"] == "approved"
+                assert call("config")["labels"][key] == payload["label"]
+                imported = call("import", {"path": workbook})
+                assert imported["rules"][key] == {}
+                ask.reset_mock()
+                result = call("run", {**run, "version": imported["version"], "rules": {key: {}}, "model": True})
+                ask.assert_not_called()
+                metric = result["metrics"][key]
+                assert metric["sql"] == draft["sql"] and len(metric["rows"]) == 1, metric
+                assert metric["rows"][0]["status"] == "通过", metric
+                assert metric["rows"][0]["expected"] == 10
+                reject_name = {**payload, "label": "重复列"}
+                try:
+                    call("metrics/draft", reject_name)
+                except HTTPError as exc:
+                    assert exc.code == 400
+                else:
+                    raise AssertionError("duplicate column")
+                ask.return_value = {**response, "sql": response["sql"].replace("p.month AS", "i.品类 AS")
+                                    .replace("o.商品金额", "i.行金额")
+                                    .replace(" WHERE", " JOIN items i ON i.order_id=o.order_id WHERE")}
+                category = call("metrics/draft", {**payload, "grain": "品类", "column": "测试品类额",
+                                                  "label": "测试品类汇总"})
+                other = call("metrics/approve", {"id": category["id"], "confirmed": dict.fromkeys(category["checks"], True)})
+                imported = call("import", {"path": workbook})
+                assert len(imported["metrics"]) == 6
+                both = call("run", {**run, "version": imported["version"], "rules": {key: {}, other["key"]: {}}})
+                grouped = both["metrics"][other["key"]]
+                assert grouped["rows"][0]["bucket"] == "食品" and grouped["rows"][0]["expected"] == 10, grouped
+                assert grouped["rows"][0]["status"] == "通过"
+                assert call(f"history/{old['id']}")["metrics"] == old["metrics"]
+                subprocess.run([sys.executable, "-B", "-c",
+                                f"import audit; assert '{key}' in audit.METRICS; assert 'unfinished' not in audit.METRICS; "
+                                f"assert audit.run_audit(audit.load_input('fixture.xlsx'), {{'{key}': {{}}}}, 'excel')"
+                                f"['metrics']['{key}']['rows'][0]['expected'] == 10"], check=True)
+        finally:
+            http.shutdown()
+            thread.join()
+    print("Draft API, rollback, concurrency, approved SQL and restart passed.")
+
+
+if __name__ == "__main__":
+    root = Path(__file__).resolve().parent
+    if sys.argv[1:] == ["--isolated"] and (root / ".test-copy").exists() and root == Path.cwd():
+        exercise()
+    else:
+        with TemporaryDirectory(dir=root) as folder:
+            target = Path(folder)
+            (target / ".test-copy").touch()
+            for file in root.glob("*.py"):
+                shutil.copyfile(file, target / file.name)
+            shutil.copytree(root / "web", target / "web")
+            config = json.loads((root / "metrics.json").read_bytes())
+            config["metrics"] = {k: v for k, v in config["metrics"].items() if k in ("gmv", "orders", "conversion", "units")}
+            config["metrics"]["unfinished"] = {"status": "draft"}
+            (target / "metrics.json").write_text(json.dumps(config), encoding="utf-8")
+            subprocess.run([sys.executable, "-B", "verify_drafts.py", "--isolated"], cwd=folder, check=True)

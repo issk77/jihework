@@ -1,4 +1,4 @@
-"""Import the sample workbook and run its four supported metric checks."""
+"""Import workbooks and run built-in and approved metric checks."""
 
 from contextlib import closing
 from datetime import date, datetime
@@ -11,14 +11,12 @@ import sqlite3
 
 from openpyxl.utils import get_column_letter
 import definition_checks
-from metric_registry import REGISTRY_FILE, REGISTRY, DEFINITIONS, REPORTS
+from metric_registry import REGISTRY_FILE, REGISTRY, DEFINITIONS, REPORTS, BUILTINS, active
 import workbook_layout as layout
 from workbook_reader import excel_path, open_workbook
 
 
 FIELDS = REGISTRY["fields"]
-if DEFINITIONS.keys() != {"gmv", "orders", "conversion", "units"}:
-    raise ValueError("metrics.json 的指标必须与已实现的 SQL 分支一致。")
 METRICS = {key: (m["label"], m["document"], m["report"], m["column"], m["precision"], tuple(m["related"]))
            for key, m in DEFINITIONS.items()}
 SOURCES = {role: (source["table"], source["columns"]) for role, source in REGISTRY["sources"].items()}
@@ -199,6 +197,9 @@ def require_fields(sheet, headers, needed):
 
 def evidence(workbook, metric):
     _, document, _, _, _, extra = METRICS[metric]
+    if metric not in BUILTINS:
+        spec = DEFINITIONS[metric]
+        return {document: {"cell": "人工审核 · 本地基准", "text": spec["description"] + " · SQL " + fingerprint(spec["sql"])[:12]}}
     return {key: workbook["documents"][key] for key in (document, *extra) if key in workbook["documents"]}
 
 
@@ -270,6 +271,10 @@ def quote(value):
 
 def compile_query(metric, rule, months, additional_success=(), *, detail=False):
     validate_rules(metric, rule)
+    if metric not in BUILTINS:
+        if detail:
+            raise ValueError("自定义指标没有逐笔查询。")
+        return DEFINITIONS[metric]["sql"]
     date_list = ", ".join(map(quote, months))
     if metric == "conversion":
         identity = "DISTINCT session_id" if rule["deduplicate"] else "session_id"
@@ -325,6 +330,11 @@ def make_db(workbook):
             db.executemany(f"INSERT INTO {table} VALUES ({marks})", workbook["sources"].get(table, []))
         db.execute("CREATE TABLE audit_periods (month TEXT PRIMARY KEY)")
         db.executemany("INSERT INTO audit_periods VALUES (?)", [(month,) for month in workbook["months"]])
+        # Build after bulk loading. Duplicate keys must remain available to the risk checks.
+        db.execute("CREATE INDEX idx_products_product_id ON products(product_id)")
+        db.execute("CREATE INDEX idx_items_order_id ON items(order_id)")
+        db.execute("CREATE INDEX idx_items_product_id ON items(product_id)")
+        db.execute("CREATE INDEX idx_orders_order_id ON orders(order_id)")
         db.commit()
         db.execute("PRAGMA query_only = ON")
         return db
@@ -333,7 +343,7 @@ def make_db(workbook):
         raise
 
 
-def query(db, sql):
+def query(db, sql, *, reads=None):
     permitted_tables = {"audit_periods", *(table for table, _ in SOURCES.values())}
     permitted_functions = {
         "abs", "avg", "cast", "coalesce", "count", "date", "datetime", "ifnull", "julianday",
@@ -342,6 +352,8 @@ def query(db, sql):
     }
 
     def authorize(action, first, second, *_):
+        if reads is not None and action == sqlite3.SQLITE_READ:
+            reads.setdefault(first, set()).add(second)
         allowed = (
             action == sqlite3.SQLITE_SELECT
             or (action == sqlite3.SQLITE_READ and first in permitted_tables)
@@ -400,8 +412,8 @@ def metric_thresholds():
     with REGISTRY_FILE.open(encoding="utf-8-sig") as source:
         registry = json.load(source, parse_float=Decimal, parse_int=Decimal)
     metrics = registry.get("metrics") if isinstance(registry, dict) else None
-    if (not isinstance(metrics, dict) or metrics.keys() != METRICS.keys()
-            or not all(isinstance(m, dict) for m in metrics.values())):
+    metrics = active(metrics)
+    if metrics.keys() != METRICS.keys():
         raise ValueError("metrics.json 的指标必须与工作台一致。")
     config = {key: {"tolerance": m.get("tolerance"), "materiality": m.get("materiality")}
               for key, m in metrics.items()}
@@ -468,14 +480,14 @@ def source_value_problem(workbook, specs, rule):
         names = list(columns)
         id_index = names.index("order_id") if "order_id" in columns else None
         for row in workbook["sources"].get(table, []):
-            if role == "03":
+            if role == "03" and "states" in rule:
                 state = row[names.index("订单状态")]
                 if not state:
                     return "订单主表存在空的订单状态，无法判定是否应纳入统计。"
                 if state not in rule["states"]:
                     continue
                 eligible.add(row[id_index])
-            if role in {"04", "05"} and row[id_index] not in eligible:
+            if "states" in rule and role in {"04", "05"} and row[id_index] not in eligible:
                 continue
             for field in fields:
                 value = row[names.index(field)]
@@ -636,6 +648,10 @@ def codex_prompt(months, rules=None):
     constraints = ""
     if rules:
         constraints = "\n以下是当前看板使用的已确认口径。只在这些规则与我的业务一致时复用，否则先把差异交给我确认。\n" + encode(rules) + "\n"
+    for key in metrics:
+        if key not in BUILTINS:
+            spec = DEFINITIONS[key]
+            constraints += f"\n自定义指标「{spec['label']}」按{spec['grain']}分组，在 {spec['report']} 报表使用列「{spec['column']}」。口径为{spec['description']}\n"
     return f"""请用我附上的业务源数据、指标口径文档和业务报表，制作一份可导入「指标口径稽核」看板的基线 Excel。
 
 当前选择的指标为 {selected}。当前看板的月份为 {reference}。用于其他业务时，以实际对账工作簿的指标、日期、分组、单位和精度为准。
@@ -825,10 +841,12 @@ def run_audit(workbook, rules, mode, sql_generator=None, reference=None, *, top_
             if blocked:
                 results[metric] = {"evidence": proof, "blocked": blocked}
                 continue
-            if metric != "conversion" and "同一订单存在不同取数值" in risk_titles:
+            if "03" in DEFINITIONS[metric]["required"] and "同一订单存在不同取数值" in risk_titles:
                 results[metric] = {"evidence": proof, "blocked": "订单号重复且取数值相互冲突"}
                 continue
-            if metric == "units" and rule["category_source"] == "products" and "商品 ID 重复" in risk_titles:
+            if ("商品 ID 重复" in risk_titles and (
+                    (metric == "units" and rule["category_source"] == "products")
+                    or (metric not in BUILTINS and "02" in DEFINITIONS[metric]["required"]))):
                 results[metric] = {"evidence": proof, "blocked": "商品 ID 重复，无法唯一映射品类"}
                 continue
             sql = compile_query(metric, rule, workbook["months"])
@@ -843,7 +861,7 @@ def run_audit(workbook, rules, mode, sql_generator=None, reference=None, *, top_
                         results[metric] = {"evidence": proof, "blocked": "当前报表的同一校验没有产出，无法建立可比基线"}
                         continue
                     sql = verified["sql"]
-                elif sql_generator and mode == "excel":
+                elif metric in BUILTINS and sql_generator and mode == "excel":
                     expected = query(db, sql)
                     try:
                         generated = sql_generator(metric, rule)
@@ -903,7 +921,8 @@ def run_audit(workbook, rules, mode, sql_generator=None, reference=None, *, top_
                     if 1 < reported <= 100 or (0 < reported <= 1 and isclose(reported, expected_rate * 100, rel_tol=0.01)):
                         row["unit_warning"] = "报表值疑似以百分数存储，请核对 0–100 与 0–1 的量纲。对账保留原值。"
                         row["reason"] += " " + row["unit_warning"]
-            add_drilldowns(db, metric, rule, workbook["months"], results[metric], detail_trials, top_n, budget)
+            if metric in BUILTINS:
+                add_drilldowns(db, metric, rule, workbook["months"], results[metric], detail_trials, top_n, budget)
     defaults = proposals(workbook)
     for metric, rule in rules.items():
         if metric in report_sql and "blocked" in results[metric]:
@@ -928,7 +947,7 @@ def run_audit(workbook, rules, mode, sql_generator=None, reference=None, *, top_
         "rules": rules, "prompt": codex_prompt(workbook["months"], rules), "rule_hash": fingerprint({"rules": rules, "evidence": {
             metric: evidence(workbook, metric) for metric in rules
         }}), "mode": mode, "engine": reference["engine"] if reference else (
-            "模型校验异常 · 含本地回退" if fallback else "模型 SQL" if sql_generator and mode == "excel" else "本地规则 SQL"
+            "模型校验异常 · 含本地回退" if fallback else "模型 SQL" if sql_generator and mode == "excel" and BUILTINS.intersection(rules) else "本地规则 SQL"
         ),
         "metrics": results, "risks": risks,
     }

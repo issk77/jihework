@@ -26,6 +26,7 @@ import cloud_workbook
 import agent_review
 import excel_export
 import model
+import metric_drafts
 import workbook_layout as layout
 from workbook_profile import sheet_profile
 from openpyxl.utils.exceptions import InvalidFileException
@@ -42,13 +43,30 @@ STATIC = {route: ((ROOT / "web" / file).read_bytes(), kind)
 APP_BUILD = audit.fingerprint([
     *(body.hex() for body, _ in STATIC.values()),
     *((ROOT / file).read_bytes().hex() for file in (
-        "server.py", "audit.py", "metrics.json", "metric_registry.py", "definition_checks.py", "report_md.py", "workbook_layout.py", "agent_review.py",
-        "agent_adapters.py", "cloud_profiles.py", "cloud_workbook.py", "evidence.py", "excel_export.py", "model.py", "workbook_reader.py", "workbook_profile.py",
+        "server.py", "audit.py", "metrics.json", "metric_registry.py", "metric_drafts.py", "definition_checks.py", "report_md.py", "workbook_layout.py", "agent_review.py",
+        "agent_adapters.py", "model_numbers.py", "cloud_profiles.py", "cloud_workbook.py", "evidence.py", "excel_export.py", "model.py", "workbook_reader.py", "workbook_profile.py",
     )),
 ])
 LABELS = {key: values[0] for key, values in audit.METRICS.items()}
-DISPLAY = [{"key": key, **{field: spec[field] for field in ("label", "precision", "next_check", "rule_fields")}}
-           for key, spec in audit.DEFINITIONS.items()]
+
+
+def display_metric(key, spec):
+    return {"key": key, **{field: spec[field] for field in ("label", "precision", "next_check", "rule_fields")},
+            **({"approved_sql": spec["sql"]} if key not in audit.BUILTINS else {})}
+
+
+DISPLAY = [display_metric(key, spec) for key, spec in audit.DEFINITIONS.items()]
+
+
+def publish_metric(key, spec):
+    audit.REGISTRY["metrics"][key] = audit.DEFINITIONS[key] = spec
+    audit.METRICS[key] = (spec["label"], spec["document"], spec["report"], spec["column"], spec["precision"], ())
+    audit.REPORTS[spec["report"]].append(spec["column"])
+    layout.SIGNATURES[spec["report"]] = (spec["grain"],)
+    LABELS[key] = spec["label"]
+    DISPLAY.append(display_metric(key, spec))
+
+
 VERDICTS = agent_review.VERDICTS
 
 
@@ -328,6 +346,16 @@ def get_history(path, run_id=None):
     return result
 
 
+def check_exploration(history, run_id, workbook):
+    if type(run_id) is not int:
+        raise ValueError("请从原诊断报告重新进入数据探索。")
+    run = get_history(history, run_id)
+    if (run.get("workbook_key") != audit.fingerprint(workbook["path"].casefold())
+            or run.get("source_hash") != workbook["source_hash"]
+            or ("reports_hash" in run and run["reports_hash"] != audit.fingerprint(workbook["reports"]))):
+        raise ValueError("工作簿与诊断报告不一致，请使用原文件。映射或数据有变化时请重新校验。")
+
+
 def input_version(workbook):
     return audit.fingerprint({key: workbook[key] for key in ("source_hash", "reports", "documents", "layout")})
 
@@ -347,9 +375,9 @@ def saved_rules(path, workbook):
             if not previous.get("workbook_key") and previous["name"] != workbook["name"]:
                 continue
             for metric, rule in previous["rules"].items():
-                if previous["metrics"].get(metric, {}).get("rows"):
+                if metric in audit.BUILTINS and previous["metrics"].get(metric, {}).get("rows"):
                     saved.setdefault(metric, rule)
-            if saved.keys() == LABELS.keys():
+            if saved.keys() == audit.BUILTINS:
                 break
     return saved
 
@@ -375,6 +403,10 @@ class Dashboard(BaseHTTPRequestHandler):
         self.send_content(audit.encode(payload).encode("utf-8"), "application/json; charset=utf-8", status)
 
     def do_GET(self):
+        with metric_drafts.reading():
+            self.get_request_data()
+
+    def get_request_data(self):
         if not self.local_request():
             self.send_json({"error": "请使用 127.0.0.1 打开本地看板。"}, 403)
             return
@@ -419,6 +451,12 @@ class Dashboard(BaseHTTPRequestHandler):
             self.send_json({"error": f"读取运行记录失败：{error}"}, 500)
 
     def do_POST(self):
+        if self.path == "/api/metrics/approve":
+            return self.process_post()
+        with metric_drafts.reading():
+            self.process_post()
+
+    def process_post(self):
         if not self.local_request():
             self.send_json({"error": "只接受本机看板发出的请求。"}, 403)
             return
@@ -433,6 +471,13 @@ class Dashboard(BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 raise ValueError("请求内容格式有误。")
             history = self.server.history_path
+            if self.path == "/api/metrics/approve":
+                self.send_json(metric_drafts.approve(payload, publish_metric))
+                return
+            if self.path == "/api/metrics/draft":
+                cloud = agent_adapters.cloud_settings(cloud_profiles.resolve(history, payload["cloud"])) if "cloud" in payload else None
+                self.send_json(metric_drafts.draft(payload, cloud))
+                return
             if self.path == "/api/cloud/profiles":
                 self.send_json(cloud_profiles.change(history, payload))
                 return
@@ -452,6 +497,9 @@ class Dashboard(BaseHTTPRequestHandler):
             if not isinstance(payload, dict) or not isinstance(payload.get("path"), str):
                 raise ValueError("请填写 Excel 路径。")
             if self.path in ("/api/cloud/preview", "/api/cloud/analyze"):
+                if self.path == "/api/cloud/preview" and "explore_run" in payload:
+                    current = audit.load_input(payload["path"], payload.get("mapping"))
+                    check_exploration(history, payload["explore_run"], current)
                 self.send_json(cloud_workbook.process(payload, send=self.path == "/api/cloud/analyze"))
                 return
             if self.path == "/api/headers":
@@ -470,17 +518,21 @@ class Dashboard(BaseHTTPRequestHandler):
             if enabled and not cloud and not model.configured():
                 raise ValueError("请先配置模型，或取消使用模型。")
             if self.path == "/api/import":
+                if "explore_run" in payload:
+                    check_exploration(history, payload["explore_run"], workbook)
                 last_file(self.server.history_path, workbook["path"])
                 saved = saved_rules(self.server.history_path, workbook)
                 draft_warning = ""
                 rules = audit.proposals(workbook)
-                if enabled and saved.keys() != LABELS.keys():
+                if enabled and saved.keys() != audit.BUILTINS:
                     try:
                         rules = model.draft(workbook, cloud)
                     except ValueError:
                         draft_warning = "模型未能解析文档，已载入本地候选规则。请逐项核实。"
                 self.send_json({
-                    "draft_warning": draft_warning,
+                    "draft_warning": draft_warning, "metrics": DISPLAY,
+                    "workbook_key": audit.fingerprint(workbook["path"].casefold()),
+                    "source_hash": workbook["source_hash"], "reports_hash": audit.fingerprint(workbook["reports"]),
                     "document": payload.get("document", ""),
                     "schema": model.schema(),
                     "extracted": {key: definition_checks.extract(key, audit.evidence(workbook, key), spec["document"])
@@ -512,6 +564,7 @@ class Dashboard(BaseHTTPRequestHandler):
             top_n = payload.get("top_n", 20)
             result = audit.run_audit(workbook, payload["rules"], mode, generator, top_n=top_n,
                                      report_sql=payload.get("report_sql"))
+            result["reports_hash"] = audit.fingerprint(workbook["reports"])
             reference = audit.run_audit(baseline, payload["rules"], "custom_base", reference=result,
                                         top_n=top_n) if baseline else None
             self.send_json(save_run(self.server.history_path, result, custom=reference,
@@ -534,7 +587,14 @@ class Dashboard(BaseHTTPRequestHandler):
             self.send_content(content, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                               filename=f"audit-filtered-{run['id']}.xlsx")
         elif self.path == "/api/agent/run":
-            self.send_json(agent_review.start(history, agent_review.task(run), payload.get("provider"), payload.get("cloud")))
+            provider = payload.get("provider", "cloud")
+            cloud = payload.get("cloud")
+            if provider == "cloud" and cloud is None:
+                active = next((p for p in cloud_profiles.profiles(history) if p["active"]), None)
+                if not active:
+                    raise ValueError("请先启用全局模型，或在高级选项中选择本次诊断工具。")
+                cloud = cloud_profiles.resolve(history, active)
+            self.send_json(agent_review.start(history, agent_review.task(run), provider, cloud))
         else:
             if self.path == "/api/agent/decision":
                 agent_review.decide(history, run, payload)

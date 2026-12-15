@@ -587,6 +587,67 @@ def verify_definition_checks(base, path, history):
         assert isolated["baseline"] is None and not isolated["rule_changes"]
 
 
+def verify_model_numbers(history):
+    import cloud_workbook
+    from unittest import TestCase
+
+    check = TestCase()
+    payload = {"run_id": 7, "task_id": "test9944", "metrics": {
+        "gmv": {"label": "近30日GMV", "eligible_count": 1, "field_84": "-1234.50", "rate": "12.5%"},
+        "orders": {"eligible_count": 1}},
+        "evidence": [{"metric": metric, "state": "可复现", "id": metric + "-trial-77", "bucket_count": 1}
+                     for metric in ("gmv", "orders")]}
+
+    def reply(**overrides):
+        item = {"metric": "gmv", "evidence_ids": ["gmv-trial-77"],
+                "assessment": "近30日GMV差额 −1,234.50 元，约 -1235 元，占比12.5%。",
+                "next_check": "核对 gmv-trial-77 的 field_84", **overrides}
+        return {"run_id": 7, "task_id": payload["task_id"], "items": [item]}
+
+    assert agent_review.validate(reply(), payload)["items"][0]["confidence"] == "中"
+    invented = reply(assessment="重算缺行1162")
+    with check.assertRaisesRegex(ValueError, "引用了输入中不存在的数值：1162"):
+        agent_review.validate(invented, payload)
+    with check.assertRaisesRegex(ValueError, "同一指标"):
+        agent_review.validate(reply(evidence_ids=["orders-trial-77"]), payload)
+    for value in ("77", "84", "30", "9944", "1234.50", "1,162.8%", "-1,162"):
+        with check.assertRaisesRegex(ValueError, "引用了输入中不存在的数值"):
+            agent_review.validate(reply(next_check=f"核对{value}项"), payload)
+
+    with TemporaryDirectory(dir=history.parent) as folder:
+        path = Path(folder) / "review.sqlite3"
+
+        def review(responses):
+            with patch("agent_review.adapters", return_value={"test": ("mock", None)}), \
+                    patch("agent_review.run_adapter", side_effect=responses) as adapter, \
+                    patch("agent_review.Thread") as thread:
+                thread.side_effect = lambda target, **kw: Mock(start=target)
+                assert agent_review.start(path, payload, "test")["status"] == "running"
+                assert adapter.call_count == len(responses)
+                assert adapter.call_args_list[0].args[2] == agent_review.INSTRUCTION
+                assert all(call.args[3] == payload for call in adapter.call_args_list)
+                if len(responses) == 2:
+                    assert "上一次返回未通过校验：" in adapter.call_args.args[2]
+                return agent_review.lookup(path, 7)
+
+        failed = review([invented, reply(next_check="检查799行")])
+        assert failed["status"] == "failed" and "引用了输入中不存在的数值：799" in failed["error"]
+        assert review([invented, reply()])["status"] == "done"
+        assert review([json.JSONDecodeError("错误", "{", 1), reply()])["status"] == "done"
+        assert review([ValueError("连接失败")])["status"] == "failed"
+
+    notes = [{"analysis": "主表 59.9 元"}, {"analysis": "明细 45 元"}]
+    with patch("agent_adapters.run_adapter", side_effect=notes + [{"analysis": "主表约60元，明细45元"}]):
+        assert cloud_workbook.analyze(None, "核对", [[], []])["calls"] == 3
+    wrong = {"analysis": "检查差额", "findings": [{"point": "金额", "evidence": "差14.9元"}]}
+    with patch("agent_adapters.run_adapter", side_effect=notes + [wrong]), \
+            check.assertRaisesRegex(ValueError, r"第 3/3 次请求失败.*引用了输入中不存在的数值：14\.9"):
+        cloud_workbook.analyze(None, "核对", [[], []])
+    with patch("agent_adapters.run_adapter", return_value={"analysis": "缺行799"}), \
+            check.assertRaisesRegex(ValueError, "第 1/1 次请求失败.*799"):
+        cloud_workbook.analyze(None, "核对", [[]])
+
+
 def verify_agent_scope(actual, changed):
     task = agent_review.task(actual)
     examples = task["metrics"]["gmv"]["example_deltas"]
@@ -712,6 +773,7 @@ def verify(path, history):
             verify_drift(path, history)
             verify_definition_checks(base, path, history)
             verify_agent_scope(actual, changed)
+            verify_model_numbers(history)
             verify_agent_decisions(base, actual, history)
             verify_cloud_workbook(base, path, history)
             verify_deepseek(base, history)
@@ -721,6 +783,12 @@ def verify(path, history):
             thread.join()
 
     with closing(audit.make_db(audit.load_input(path))) as db:
+        for table, field in (("products", "product_id"), ("items", "order_id"),
+                             ("items", "product_id"), ("orders", "order_id")):
+            index = f"idx_{table}_{field}"
+            assert db.execute("SELECT tbl_name FROM sqlite_master WHERE type='index' AND name=?", (index,)).fetchone() == (table,)
+            assert db.execute("SELECT name FROM pragma_index_info(?)", (index,)).fetchall() == [(field,)]
+        assert db.execute("PRAGMA query_only").fetchone() == (1,)
         for forbidden in ("DELETE FROM orders", "SELECT sql FROM sqlite_master", "ATTACH DATABASE ':memory:' AS other"):
             try:
                 audit.query(db, forbidden)

@@ -40,6 +40,8 @@ def supplement(workbook, text, definitions):
 
 def extract(metric, proof, document):
     """Competing statements are surfaced for review, never decided by match order."""
+    if not DEFINITIONS[metric]["rule_fields"]:
+        return {}
     fields = {}
 
     def record(key, value, source, phrase):

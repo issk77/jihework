@@ -5,6 +5,7 @@ import os
 from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
+from metric_registry import BUILTINS
 from audit import METRICS, SOURCES, encode, evidence, proposals
 from agent_adapters import run_adapter
 
@@ -52,9 +53,9 @@ def schema():
 
 
 def draft(workbook, cloud=None):
-    local = proposals(workbook)
+    local = {k: v for k, v in proposals(workbook).items() if k in BUILTINS}
     payload = {
-        "documents": {metric: {key: row["text"] for key, row in evidence(workbook, metric).items()} for metric in METRICS},
+        "documents": {metric: {key: row["text"] for key, row in evidence(workbook, metric).items()} for metric in local},
         "schema": schema(),
         "field_types_and_examples": local,
     }
@@ -69,7 +70,7 @@ def draft(workbook, cloud=None):
         not isinstance(result[key], dict) or result[key].keys() != local[key].keys() for key in local
     ):
         raise ValueError("模型返回的口径字段与首版结构不符。请重试或切换到本地规则。")
-    return result
+    return {**result, **{k: {} for k in METRICS if k not in BUILTINS}}
 
 
 def sql_generator(workbook, cloud=None):

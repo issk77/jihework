@@ -16,6 +16,10 @@ from urllib.request import HTTPRedirectHandler, ProxyHandler, Request, build_ope
 from audit import encode
 
 
+class InvalidReply(ValueError):
+    """The model returned unusable JSON, as distinct from a transport failure."""
+
+
 ROOT = Path(__file__).resolve().parent
 RUNTIME = ROOT / "data" / "agent-runtime"
 CODEX_RUNTIME = RUNTIME / "codex"
@@ -228,7 +232,7 @@ def call_http(url, payload, api_key=None):
     except (URLError, TimeoutError) as error:
         raise ValueError(f"{label}连接失败或超时，请检查服务后重试。") from error
     except json.JSONDecodeError as error:
-        raise ValueError(f"{label}没有返回有效 JSON。") from error
+        raise InvalidReply(f"{label}没有返回有效 JSON（第 {error.lineno} 行第 {error.colno} 列，{error.msg}）。") from error
 
 
 def child_environment(scratch):
@@ -325,7 +329,7 @@ def workbuddy_json_text(text):
         if isinstance(value, dict) and {"run_id", "task_id", "items"}.issubset(value):
             matches.append(value)
     if len(matches) != 1:
-        raise ValueError("WorkBuddy 的文字结果缺少唯一、可校验的复核 JSON。")
+        raise InvalidReply("WorkBuddy 的文字结果缺少唯一、可校验的复核 JSON。")
     return matches[0]
 
 
@@ -340,7 +344,7 @@ def call_workbuddy(launcher, instruction, task, scratch):
     if run.returncode or not run.stdout.strip():
         text = (run.stdout[-12000:] + run.stderr[-10000:]).decode("utf-8", errors="replace").lower()
         if any(phrase in text for phrase in ("login", "unauthorized", "authentication required", "登录", "未授权", "401")):
-            raise ValueError("WorkBuddy 工作进程需要登录。请运行「登录稽核 WorkBuddy.cmd」，输入 /login 后重试。")
+            raise ValueError("WorkBuddy 工作进程需要登录。请在项目目录运行 python -B agent_adapters.py --workbuddy，输入 /login 后重试。")
         if any(phrase in text for phrase in ("enotfound", "eai_again", "enetwork", "network error", "fetch failed")):
             raise ValueError("WorkBuddy 无法连接腾讯服务。请检查其网络和登录状态。")
         raise ValueError(f"WorkBuddy Code CLI 未返回复核结果（退出码 {run.returncode}）。请检查登录和模型配置。")
@@ -386,10 +390,10 @@ def run_adapter(key, settings, instruction, task):
             if not isinstance(choice, dict):
                 raise ValueError("服务商没有返回有效的 Chat Completions 结果。")
             if choice.get("finish_reason") == "length":
-                raise ValueError("模型输出达到长度限制，JSON 未完整返回。请缩短分析要求。")
+                raise InvalidReply("模型输出达到长度限制，JSON 未完整返回。请缩短分析要求。")
             content = choice["message"]["content"]
             if not isinstance(content, str) or not content.strip():
-                raise ValueError("模型未返回有效内容，请检查该模型的 JSON 输出支持。")
+                raise InvalidReply("模型未返回有效内容，请检查该模型的 JSON 输出支持。")
             return json.loads(content)
         RUNTIME.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix="review-", dir=RUNTIME) as directory:
@@ -402,7 +406,9 @@ def run_adapter(key, settings, instruction, task):
             if run.returncode:
                 raise ValueError(f"Agent 适配命令返回退出码 {run.returncode}。")
             return json.loads(run.stdout)
-    except (json.JSONDecodeError, UnicodeError, KeyError, IndexError, TypeError) as error:
+    except json.JSONDecodeError as error:
+        raise InvalidReply(f"Agent 返回的 JSON 解析失败（第 {error.lineno} 行第 {error.colno} 列，{error.msg}）。") from error
+    except (UnicodeError, KeyError, IndexError, TypeError) as error:
         raise ValueError("Agent 没有返回符合约定的 JSON。") from error
     except OSError as error:
         raise ValueError(f"无法读取或写入 Agent 任务文件（系统错误 {error.errno}）。") from error
