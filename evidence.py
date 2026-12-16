@@ -1,6 +1,6 @@
 """Group the stored audit evidence for exports and agent review."""
 
-from audit import DEFINITIONS, METRICS
+from audit import run_definitions
 
 
 def collect(run):
@@ -10,7 +10,7 @@ def collect(run):
         evidence.append({"id": f"{metric}-{key}", "metric": metric, "state": state, "title": title,
                          "buckets": sorted(set(buckets)), "note": note, "sql": sql})
 
-    for metric in METRICS:
+    for metric, spec in run_definitions(run).items():
         result = run["metrics"].get(metric, {})
         rows = result.get("rows", [])
         wrong = [row["bucket"] for row in rows if row["status"] == "数值偏差"]
@@ -37,5 +37,5 @@ def collect(run):
         covered = {bucket for item in evidence if item["metric"] == metric for bucket in item["buckets"]}
         pending = [row for row in rows if row["status"] != "通过" and row["bucket"] not in covered]
         if pending:
-            add(metric, "pending", "待定位", "需核对取数逻辑", [row["bucket"] for row in pending], DEFINITIONS[metric]["evidence_hint"])
+            add(metric, "pending", "待定位", "需核对取数逻辑", [row["bucket"] for row in pending], spec["evidence_hint"])
     return evidence

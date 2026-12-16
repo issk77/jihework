@@ -5,15 +5,16 @@ from datetime import date, datetime
 from decimal import Decimal, ROUND_HALF_UP
 from hashlib import sha256
 import json
-from math import isclose
+from math import isclose, isfinite
 import re
 import sqlite3
 
 from openpyxl.utils import get_column_letter
 import definition_checks
+from model_numbers import UNITS, metric_unit
 from metric_registry import REGISTRY_FILE, REGISTRY, DEFINITIONS, REPORTS, BUILTINS, active
 import workbook_layout as layout
-from workbook_reader import excel_path, open_workbook
+from workbook_reader import excel_path, open_workbook, fast_workbook, plain_workbook, ReaderFallback
 
 
 FIELDS = REGISTRY["fields"]
@@ -105,8 +106,17 @@ def document_name(value):
 
 def load_input(raw_path, mapping=None):
     path = excel_path(raw_path)
+    if plain_workbook(path):
+        try:
+            return read_input(path, mapping, fast_workbook)
+        except ReaderFallback:
+            pass
+    return read_input(path, mapping, open_workbook)
+
+
+def read_input(path, mapping, reader):
     sources, reports, documents, sheets = {}, {}, {}, []
-    with open_workbook(path) as book:
+    with reader(path) as book:
         sheet_names = [sheet.title for sheet in book]
         catalog = layout.available_sheets(book)
         resolved = layout.resolve(catalog, ROLE_FIELDS, mapping, lambda sheet, row: layout.peek_header(book, sheet, row))
@@ -408,6 +418,45 @@ def report_values(workbook, metric):
     return values, duplicates, cells
 
 
+def metric_snapshot(key, result, thresholds):
+    # The run already retains the evaluated rules, evidence and executed SQL.
+    spec = DEFINITIONS[key]
+    sql = result.get("sql") or spec.get("sql")
+    definition = {name: spec[name] for name in (
+        "label", "grain", "column", "precision", "excel_format", "next_check", "evidence_hint",
+        "description", "review", "rule_fields", "report"
+    ) if name in spec}
+    definition.update(
+        key=key, unit=metric_unit(key, spec),
+        tolerance={k: str(v) for k, v in thresholds["tolerance"].items()},
+        materiality=str(thresholds["materiality"]), sql_hash=fingerprint(sql) if sql else None,
+    )
+    if sql and "sql" not in result:
+        definition["approved_sql"] = sql
+    return {**definition, "version": fingerprint(definition)}
+
+
+def run_definitions(run):
+    """Use frozen display metadata without registering old metrics for new audits."""
+    if "metric_snapshot" in run:
+        return {item["key"]: item for item in run["metric_snapshot"]}
+    # Pre-snapshot history: custom metrics had fixed precision and the label in evidence.
+    definitions = {}
+    for key in run.get("rules", run["metrics"]):
+        result = run["metrics"].get(key, {})
+        if key in BUILTINS:
+            spec = DEFINITIONS[key]
+            definitions[key] = {name: spec[name] for name in
+                                ("label", "precision", "excel_format", "next_check", "evidence_hint")}
+        else:
+            hint = "核对已审核的本地 SQL 与报表口径"
+            definitions[key] = {"label": next(iter(result.get("evidence", {})), key),
+                                "precision": 6, "excel_format": "#,##0.######", "next_check": hint,
+                                "evidence_hint": "检查本地基准 SQL 和源表映射"}
+        definitions[key].update(key=key, legacy=True, unit=UNITS.get(key, ""))
+    return definitions
+
+
 def metric_thresholds():
     with REGISTRY_FILE.open(encoding="utf-8-sig") as source:
         registry = json.load(source, parse_float=Decimal, parse_int=Decimal)
@@ -479,9 +528,11 @@ def source_value_problem(workbook, specs, rule):
         table, columns = SOURCES[role]
         names = list(columns)
         id_index = names.index("order_id") if "order_id" in columns else None
+        positions = [(names.index(field), field, columns[field] != "TEXT", field in DATE_FIELDS) for field in fields]
+        state_index = names.index("订单状态") if role == "03" and "states" in rule else None
         for row in workbook["sources"].get(table, []):
-            if role == "03" and "states" in rule:
-                state = row[names.index("订单状态")]
+            if state_index is not None:
+                state = row[state_index]
                 if not state:
                     return "订单主表存在空的订单状态，无法判定是否应纳入统计。"
                 if state not in rule["states"]:
@@ -489,13 +540,13 @@ def source_value_problem(workbook, specs, rule):
                 eligible.add(row[id_index])
             if "states" in rule and role in {"04", "05"} and row[id_index] not in eligible:
                 continue
-            for field in fields:
-                value = row[names.index(field)]
+            for index, field, numeric_field, date_field in positions:
+                value = row[index]
                 if value is None or (isinstance(value, str) and not value.strip()):
                     return f"{layout.LABELS[role]}的「{field}」存在影响计算的空值。"
-                if columns[field] != "TEXT" and (type(value) not in {int, float} or not Decimal(str(value)).is_finite()):
+                if numeric_field and type(value) is not int and (type(value) is not float or not isfinite(value)):
                     return f"{layout.LABELS[role]}的「{field}」存在无法识别的数字。"
-                if field in DATE_FIELDS:
+                if date_field:
                     try:
                         date.fromisoformat(value[:10])
                     except (TypeError, ValueError):
@@ -950,4 +1001,5 @@ def run_audit(workbook, rules, mode, sql_generator=None, reference=None, *, top_
             "模型校验异常 · 含本地回退" if fallback else "模型 SQL" if sql_generator and mode == "excel" and BUILTINS.intersection(rules) else "本地规则 SQL"
         ),
         "metrics": results, "risks": risks,
+        "metric_snapshot": [metric_snapshot(k, results[k], thresholds[k]) for k in METRICS if k in rules],
     }

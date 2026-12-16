@@ -14,6 +14,49 @@ from urllib.error import HTTPError
 from openpyxl import Workbook
 
 
+def verify_rollback(run_id, key):
+    """Exercise history with the original registry restored in a fresh process."""
+    from io import BytesIO
+    from contextlib import closing
+    from openpyxl import load_workbook
+    import agent_review
+    import audit
+    import excel_export
+    import report_md
+    import server
+
+    assert key not in audit.METRICS and key not in server.LABELS
+    history = Path("history.sqlite3")
+    run = server.get_history(history, run_id)
+    spec = audit.run_definitions(run)[key]
+    assert spec["label"] == "测试月金额" and spec["precision"] == 6 and spec["version"]
+    assert spec["sql_hash"] == audit.fingerprint(run["metrics"][key]["sql"])
+    assert spec["tolerance"] == {"absolute": "0", "relative": "0"} and spec["materiality"] == "0"
+    assert spec["review"]["time"] == "下单时间" and spec["unit"] == "元"
+    for legacy in (False, True):
+        if legacy:
+            with closing(server.get_db(history)) as db, db:
+                db.execute("UPDATE runs SET result=json_remove(result,'$.metric_snapshot') WHERE id=?", (run_id,))
+            run = server.get_history(history, run_id)
+            assert audit.run_definitions(run)[key]["legacy"]
+        assert "测试月金额" in report_md.render(run)
+        assert "测试品类汇总" in report_md.render(run)
+        task = agent_review.task(run)
+        assert task["metrics"][key]["label"] == "测试月金额"
+        assert task["metrics"][key]["example_deltas"][0]["difference"] == "2.000000"
+        ref = next(ref for ref in task["evidence"] if ref["metric"] == key)
+        if not legacy:
+            item = {"metric": key, "assessment": "差额2元", "next_check": "核对", "evidence_ids": [ref["id"]]}
+            reply = {"run_id": run_id, "task_id": task["task_id"], "items": [item]}
+            assert agent_review.validate(reply, task, definitions=audit.run_definitions(run))["items"]
+        data = excel_export.build_export(run, [[key, "2026-01"]])
+        with closing(load_workbook(BytesIO(data))) as book:
+            assert book["筛查结果"]["B8"].value == "测试月金额"
+            assert book["筛查结果"]["G8"].value == 2
+            assert book["筛查结果"]["G8"].number_format == spec["excel_format"]
+        assert key not in audit.METRICS
+
+
 def exercise():
     import audit
     import model
@@ -136,14 +179,71 @@ def exercise():
                 assert grouped["rows"][0]["bucket"] == "食品" and grouped["rows"][0]["expected"] == 10, grouped
                 assert grouped["rows"][0]["status"] == "通过"
                 assert call(f"history/{old['id']}")["metrics"] == old["metrics"]
+                def current():
+                    return next(m for m in call("metrics")["metrics"] if m["key"] == key)
+
+                def confirm(item):
+                    return call("metrics/approve", {"id": item["id"], "confirmed": dict.fromkeys(item["checks"], True)})
+
+                def rejected(action, params):
+                    before = path.read_bytes()
+                    try:
+                        call(action, params)
+                    except HTTPError as exc:
+                        assert exc.code == 400 and path.read_bytes() == before
+                        return
+                    raise AssertionError("Unexpected change")
+
+                identity = {"key": key, "version": current()["version"]}
+                rejected("metrics/change", {"key": "orders", "status": "disabled", "version": ""})
+                ask.return_value = {**response, "sql": response["sql"].replace("SUM(o.商品金额)", "SUM(o.商品金额)*2")}
+                edit = call("metrics/draft", {**identity, **payload, "description": "金额翻倍"})
+                assert any(item["id"] == edit["id"] for item in call("metrics")["drafts"])
+                count = len(call("history"))
+                preview = call("metrics/preview", {"id": edit["id"], "path": workbook, "version": imported["version"]})
+                assert preview == {"sample": [["2026-01", 20]], "count": 1}
+                assert len(call("history")) == count and current()["sql"] == response["sql"]
+                stale = call("metrics/draft", {**identity, **payload, "description": "并行修订"})
+                assert confirm(edit)["revision"] == 2
+                rejected("metrics/approve", {"id": stale["id"], "confirmed": dict.fromkeys(stale["checks"], True)})
+                call("metrics/discard", {"id": stale["id"]})
+                rejected("metrics/change", {**identity, "status": "disabled"})
+                rejected("run", {**run, "version": imported["version"], "rules": both["rules"]})
+                disabled = {"key": key, "version": current()["version"], "status": "disabled"}
+                with patch("metric_drafts.os.replace", side_effect=PermissionError()):
+                    rejected("metrics/change", disabled)
+                assert call("metrics/change", disabled)["revision"] == 3
+                assert key not in call("config")["labels"] and key not in call("import", {"path": workbook})["rules"]
+                assert call(f"history/{both['id']}") == both
+                historic = {"key": key, "version": current()["version"], "revision": 1}
+                pending = call("metrics/restore", historic)
+                rejected("metrics/approve", {"id": pending["id"], "confirmed": {"sql": True}})
+                call("metrics/discard", {"id": pending["id"]})
+                rejected("metrics/approve", {"id": pending["id"], "confirmed": dict.fromkeys(pending["checks"], True)})
+                assert confirm(call("metrics/restore", historic))["status"] == "disabled"
+                assert current()["sql"] == response["sql"]
+                assert call("metrics/change", {"key": key, "status": "approved",
+                                               "version": current()["version"]})["revision"] == 5
+                assert len(current()["history"]) == 4
+                assert other["key"] in call("config")["labels"] and key in call("config")["labels"]
                 subprocess.run([sys.executable, "-B", "-c",
                                 f"import audit; assert '{key}' in audit.METRICS; assert 'unfinished' not in audit.METRICS; "
                                 f"assert audit.run_audit(audit.load_input('fixture.xlsx'), {{'{key}': {{}}}}, 'excel')"
                                 f"['metrics']['{key}']['rows'][0]['expected'] == 10"], check=True)
+                from openpyxl import load_workbook
+                changed = load_workbook(workbook)
+                changed["月报"]["B2"] = 12
+                changed.save(workbook)
+                changed.close()
+                imported = call("import", {"path": workbook})
+                revised = call("run", {**run, "version": imported["version"], "rules": both["rules"]})
         finally:
             http.shutdown()
             thread.join()
-    print("Draft API, rollback, concurrency, approved SQL and restart passed.")
+    path.write_bytes(original)
+    subprocess.run([sys.executable, "-B", "-c",
+                    f"import verify_drafts; verify_drafts.verify_rollback({revised['id']}, '{key}')"], check=True)
+    print("Draft API, rollback, concurrency, approved SQL, restart and historical exports passed.")
 
 
 if __name__ == "__main__":

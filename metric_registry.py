@@ -17,7 +17,7 @@ def active(metrics):
         if not isinstance(spec, dict):
             raise ValueError("指标配置格式有误。")
         status = spec.get("status", "approved" if key in BUILTINS else None)
-        if status == "draft" and key not in BUILTINS:
+        if status in ("draft", "disabled") and key not in BUILTINS:
             continue
         if status != "approved" or (key not in BUILTINS and not spec.get("sql")):
             raise ValueError(f"指标 {key} 缺少已审核的配置。")

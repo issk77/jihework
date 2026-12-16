@@ -310,6 +310,7 @@ def verify_cloud_workbook(base, path, history):
         local = {**query, "cloud": {"url": settings["url"], "model": settings["model"]}}
         preview = fetch(base, "/api/cloud/preview", local)
         assert preview["batches"] > 1 and preview["calls"] == preview["batches"] + 1
+        assert preview["max_calls"] == 2 * preview["calls"]
         data = {**query, "ticket": preview["ticket"], "confirmed": True}
         rejected({**data, "confirmed": False})
         rejected({**data, "cloud": {**settings, "url": "https://model.example/v1"}})
@@ -628,7 +629,9 @@ def verify_model_numbers(history):
                 assert all(call.args[3] == payload for call in adapter.call_args_list)
                 if len(responses) == 2:
                     assert "上一次返回未通过校验：" in adapter.call_args.args[2]
-                return agent_review.lookup(path, 7)
+                state = agent_review.lookup(path, 7)
+                assert state["calls"] == adapter.call_count and state["retries"] == adapter.call_count - 1
+                return state
 
         failed = review([invented, reply(next_check="检查799行")])
         assert failed["status"] == "failed" and "引用了输入中不存在的数值：799" in failed["error"]
@@ -636,16 +639,76 @@ def verify_model_numbers(history):
         assert review([json.JSONDecodeError("错误", "{", 1), reply()])["status"] == "done"
         assert review([ValueError("连接失败")])["status"] == "failed"
 
+    # Different metrics, group names, dates and units cannot lend each other values.
+    scoped = json.loads(audit.encode(payload))
+    scoped["metrics"]["orders"]["example_deltas"] = [{"bucket": "2026-05", "difference": 1162}]
+    scoped["metrics"]["gmv"]["example_deltas"] = [
+        {"bucket": "2026-05", "reported": 115, "expected": 100, "difference": "15"},
+        {"bucket": "2026-06", "reported": 290, "expected": 300, "difference": "-10"}]
+    scoped["evidence"][0]["buckets"] = ["2026-05"]
+    scoped["evidence"].append({**scoped["evidence"][0], "id": "gmv-other", "buckets": ["2026-06"]})
+    for text in ("重算缺行1162", "金额偏差15%", "重算缺行2026", "差额100元", "报表100元",
+                 "差额-10元", "差额15件", "差额15万元", "2026-06差额15元", "偏低15元", "差额1元"):
+        with check.assertRaises(ValueError, msg=text):
+            agent_review.validate(reply(assessment=text), scoped)
+    agent_review.validate(reply(assessment="2026-05 报表115元，重算100元，偏高15元"), scoped)
+    agent_review.validate(reply(assessment="2026-06 偏低10元", next_check="核对", evidence_ids=["gmv-other"]), scoped)
+    both = ["gmv-trial-77", "gmv-other"]
+    with check.assertRaises(ValueError):
+        agent_review.validate(reply(assessment="2026-05差额-10元，2026-06差额15元", evidence_ids=both), scoped)
+    agent_review.validate(reply(assessment="2026-05差额15元，2026-06差额-10元", evidence_ids=both), scoped)
+    conversion = {"run_id": 7, "task_id": "test9944", "metrics": {"conversion": {
+        "eligible_count": 1, "example_deltas": [{"bucket": "2026-05", "difference": "0.015", "expected": 0.12}]}},
+        "evidence": [{"metric": "conversion", "state": "可复现", "id": "c", "bucket_count": 1, "buckets": ["2026-05"]}]}
+    rate = reply(metric="conversion", assessment="重算12%，差额1.5个百分点", evidence_ids=["c"], next_check="核对")
+    agent_review.validate(rate, conversion)
+    rate["items"][0]["assessment"] = "差额1.5%"
+    with check.assertRaises(ValueError):
+        agent_review.validate(rate, conversion)
+
+    parts = [[{"sheet": "主表", "first_row": [1, ["金额"]], "rows": [[1, ["金额"]], [2, [59.9]]]}],
+             [{"sheet": "明细", "first_row": [1, ["金额"]], "rows": [[1, ["金额"]], [2, [45]]]}]]
     notes = [{"analysis": "主表 59.9 元"}, {"analysis": "明细 45 元"}]
     with patch("agent_adapters.run_adapter", side_effect=notes + [{"analysis": "主表约60元，明细45元"}]):
-        assert cloud_workbook.analyze(None, "核对", [[], []])["calls"] == 3
+        assert cloud_workbook.analyze(None, "核对", parts)["calls"] == 3
     wrong = {"analysis": "检查差额", "findings": [{"point": "金额", "evidence": "差14.9元"}]}
-    with patch("agent_adapters.run_adapter", side_effect=notes + [wrong]), \
-            check.assertRaisesRegex(ValueError, r"第 3/3 次请求失败.*引用了输入中不存在的数值：14\.9"):
-        cloud_workbook.analyze(None, "核对", [[], []])
+    with patch("agent_adapters.run_adapter", side_effect=notes + [wrong, wrong]) as calls, \
+            check.assertRaisesRegex(ValueError, r"第 3/3 步失败.*实际请求 4 次，含重试 1 次.*引用了输入中不存在的数值：14\.9"):
+        cloud_workbook.analyze(None, "核对", parts)
+    assert calls.call_count == 4
+    assert calls.call_args_list[2].args[3] == calls.call_args_list[3].args[3]
+    assert "上一次返回未通过校验" in calls.call_args.args[2]
     with patch("agent_adapters.run_adapter", return_value={"analysis": "缺行799"}), \
-            check.assertRaisesRegex(ValueError, "第 1/1 次请求失败.*799"):
+            check.assertRaisesRegex(ValueError, "第 1/1 步失败.*实际请求 2 次.*799"):
         cloud_workbook.analyze(None, "核对", [[]])
+
+
+    # Retry only the failed batch. Neither the question nor other batches can justify a value.
+    bad = {"analysis": "发现799元"}
+    with patch("agent_adapters.run_adapter", side_effect=[bad, bad]) as adapter, \
+            check.assertRaisesRegex(ValueError, "第 1/2 批.*实际请求 2 次，含重试 1 次.*799"):
+        cloud_workbook.analyze(None, "是否有799元？", parts)
+    assert adapter.call_count == 2
+    with patch("agent_adapters.run_adapter", side_effect=[bad, *notes, wrong, notes[0]]) as adapter:
+        result = cloud_workbook.analyze(None, "核对", parts)
+        assert (result["planned_calls"], result["calls"], result["retries"]) == (3, 5, 2)
+        assert adapter.call_count == result["calls"]
+        assert [call.args[3].get("batch") for call in adapter.call_args_list] == [1, 1, 2, None, None]
+        assert "799" not in audit.encode(adapter.call_args.args[3])
+    with patch("agent_adapters.run_adapter", side_effect=[{"analysis": ""}, notes[0]]):
+        result = cloud_workbook.analyze(None, "核对", parts[:1])
+        assert (result["batches"], result["calls"], result["retries"]) == (1, 2, 1)
+    with patch("agent_adapters.run_adapter", side_effect=ValueError("连接失败")) as adapter, \
+            check.assertRaisesRegex(ValueError, "实际请求 1 次，含重试 0 次.*连接失败"):
+        cloud_workbook.analyze(None, "核对", parts)
+    assert adapter.call_count == 1
+    sheet = {"sheet": "月报", "first_row": [1, ["金额", "订单号"]],
+             "rows": [[2, [15, 799]], [3, [{"formula": "=12+34", "cached": 46}, 1162]]]}
+    for text in ("金额799元", "偏差15%", "金额3元", "金额34元", "金额1162元"):
+        with patch("agent_adapters.run_adapter", return_value={"analysis": text}), check.assertRaises(ValueError):
+            cloud_workbook.analyze(None, "核对", [[sheet]])
+    with patch("agent_adapters.run_adapter", return_value={"analysis": "第2至3行，合计61元"}):
+        assert cloud_workbook.analyze(None, "核对", [[sheet]])["calls"] == 1
 
 
 def verify_agent_scope(actual, changed):

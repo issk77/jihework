@@ -3,7 +3,7 @@
 from contextlib import closing, contextmanager
 from itertools import islice
 from pathlib import Path
-from zipfile import BadZipFile
+from zipfile import BadZipFile, ZipFile
 
 from openpyxl import load_workbook
 from openpyxl.utils.exceptions import InvalidFileException
@@ -22,8 +22,63 @@ def excel_path(raw_path):
     return path
 
 
+# A plain XML table has no styled dates, formulas or error cells. Calamine
+# maps Excel errors to blanks, so only accelerate this conservative subset.
+FAST_BYTES = 1 << 20
+
+
+def plain_workbook(path):
+    if path.suffix.lower() not in XML_FORMATS or path.stat().st_size < FAST_BYTES:
+        return False
+    with ZipFile(path) as book:
+        for name in book.namelist():
+            if not name.startswith("xl/worksheets/") or not name.endswith(".xml"):
+                continue
+            with book.open(name) as stream:
+                tail = b""
+                while chunk := stream.read(1024 * 1024):
+                    block = tail + chunk
+                    # Unusual encodings or attribute spacing also stay on the original reader.
+                    if any(marker in block for marker in (
+                            b' s=', b't="e"', b"t='e'", b'<f', b't="d"', b"t='d'",
+                            b'\0', b' =', b'= ', b'\t', b'\r', b'\n')):
+                        return False
+                    tail = block[-8:]
+    return True
+
+
+class ReaderFallback(Exception):
+    """A native value cannot be mapped losslessly. Re-read using openpyxl."""
+
+
+def xml_value(value):
+    if value == "":
+        return None
+    if type(value) is float and value.is_integer():
+        if abs(value) >= 2 ** 53:
+            raise ReaderFallback
+        return int(value)
+    if value is not None and type(value) not in (str, float, int, bool):
+        raise ReaderFallback
+    return value
+
+
+@contextmanager
+def fast_workbook(path):
+    try:
+        from python_calamine import CalamineWorkbook, CalamineError
+    except ImportError as exc:
+        raise ReaderFallback from exc
+    try:
+        with closing(CalamineWorkbook.from_path(path)) as book:
+            yield BinaryWorkbook(book, xml=True)
+    except (CalamineError, OverflowError) as exc:
+        raise ReaderFallback from exc
+
+
 class BinarySheet:
-    def __init__(self, workbook, name):
+    def __init__(self, workbook, name, xml=False):
+        self.xml = xml
         self.workbook = workbook
         self.title = name
         self.sheet = None
@@ -38,13 +93,20 @@ class BinarySheet:
             return
         padding = (None,) * self.sheet.start[1]
         for data in islice(self.sheet.iter_rows(), min_row - 1, max_row):
-            row = padding + tuple(data)
-            yield row[:max_col]
+            row = (padding + tuple(data))[:max_col]
+            if self.xml:
+                row = tuple(map(xml_value, row))
+                if max_col is None:
+                    end = len(row)
+                    while end and row[end - 1] is None:
+                        end -= 1
+                    row = row[:end]
+            yield row
 
 
 class BinaryWorkbook:
-    def __init__(self, workbook):
-        self.sheets = {name: BinarySheet(workbook, name) for name in workbook.sheet_names}
+    def __init__(self, workbook, xml=False):
+        self.sheets = {name: BinarySheet(workbook, name, xml) for name in workbook.sheet_names}
 
     def __iter__(self):
         return iter(self.sheets.values())

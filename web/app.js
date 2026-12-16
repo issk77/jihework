@@ -1,7 +1,7 @@
 "use strict";
 
 const $ = (selector) => document.querySelector(selector);
-let labels, fields, definitions;
+let labels, fields, definitions, activeLabels, activeDefinitions;
 const modes = {
   excel: "Excel 业务方报表", simulation_base: "内置模拟报表 · 基线",
   simulation_changed: "内置模拟报表 · 变更版", custom_base: "自选 Excel 基线",
@@ -269,7 +269,7 @@ $("#whole-preview").onclick = async () => {
     previewTicket = result.ticket;
     $("#whole-manifest").innerHTML = "<strong>" + esc(result.file) + " → " + esc(result.model) + " · " +
       esc(result.endpoint) + "</strong><p>" + result.sheets.length + " 张表 · 约 " + Math.ceil(result.bytes / 1024) +
-      " KiB 数据 · " + result.batches + " 批 · 共 " + result.calls + " 次 API 请求（含汇总）。预览 10 分钟内有效。</p>" +
+      " KiB 数据 · " + result.batches + " 批 · 预计 " + result.calls + " 次 API 请求（含汇总）。每步校验失败最多重试一次，最多 " + result.max_calls + " 次，重试可能计费。预览 10 分钟内有效。</p>" +
       table(["工作表", "可见性", "非空行（含表头）", "可读取的公式"], result.sheets.map(s =>
         cells([s.name, s.visibility, s.rows, s.formulas])));
     $("#whole-confirm").hidden = false;
@@ -312,11 +312,12 @@ $("#whole-send").onclick = async () => {
   try {
     const reply = await api("/api/cloud/analyze", payload);
     if (imported.path !== payload.path) return;
-    $("#whole-source").textContent = payload.question + "\n" + source + " · " + reply.calls + " 次请求 · 结果仅在本页显示";
+    $("#whole-source").textContent = payload.question + "\n" + source + " · 预计 " + reply.planned_calls + " 次，实际请求 " + reply.calls + " 次（含重试 " + reply.retries + " 次） · 结果仅在本页显示";
     $("#whole-context").open = false;
     renderCloudAnswer(reply);
     $("#whole-result").hidden = false;
-    status.textContent = reply.calls > 1 ? "分批分析已完成。跨批去重和精确金额请在本机复核。" : "分析已完成。";
+    status.textContent = "分析已完成，实际请求 " + reply.calls + " 次，含重试 " + reply.retries + " 次。" +
+      (reply.batches > 1 ? "跨批去重和精确金额请在本机复核。" : "");
   } catch (error) { status.textContent = error.message; }
   finally { controls.forEach(control => { control.disabled = false; }); }
 };
@@ -449,16 +450,16 @@ function showInput(data, useModel) {
   $("#rules-note").textContent = data.draft_warning || (data.saved?.length
     ? "已载入同一版文档确认过的口径。修改字段后可重新确认。"
     : "核对候选规则后，勾选本次运行的指标。字段旁可查看原文依据，未明确的内容请手动确认。");
-  $("#rule-list").innerHTML = Object.entries(labels).map(([metric, label]) =>
+  $("#rule-list").innerHTML = Object.entries(activeLabels).map(([metric, label]) =>
     '<article class="rule" data-metric="' + metric + '"><label class="check"><input type="checkbox" class="approved"' +
     (readiness[metric]?.source ? " disabled" : data.saved?.includes(metric) ? " checked" : "") +
     ">确认 " + esc(label) + "</label>" +
     (readiness[metric]?.source || readiness[metric]?.report
       ? '<p class="mapping-note">' + esc(readiness[metric].source || readiness[metric].report) + "</p>" : "") +
-    '<div class="rule-fields">' + definitions[metric].rule_fields.map((key) =>
+    '<div class="rule-fields">' + activeDefinitions[metric].rule_fields.map((key) =>
       ruleField(key, data.rules[metric]?.[key], data.extracted?.[metric]?.[key],
         data.saved?.includes(metric) ? "历史确认值" : useModel && !data.draft_warning ? "模型建议值" : "默认值")).join("") +
-    "</div>" + detail("查看已审核的本地基准 SQL", definitions[metric].approved_sql) + documentProof(data.evidence?.[metric]) + "</article>").join("");
+    "</div>" + detail("查看已审核的本地基准 SQL", activeDefinitions[metric].approved_sql) + documentProof(data.evidence?.[metric]) + "</article>").join("");
   $("#rule-list").querySelectorAll("[data-field]").forEach((control) => {
     control.addEventListener("input", () => {
       control.closest(".rule").querySelector(".approved").checked = false;
@@ -468,7 +469,7 @@ function showInput(data, useModel) {
   });
   $("#sql-schema").textContent = Object.entries({...data.schema, audit_periods: {month: "TEXT"}})
     .map(([key, cols]) => key + " (" + Object.keys(cols).join(", ") + ")").join("\n");
-  $("#business-inputs").innerHTML = Object.entries(labels).map(([key, name]) =>
+  $("#business-inputs").innerHTML = Object.entries(activeLabels).map(([key, name]) =>
     '<label>' + esc(name) + '<textarea spellcheck="false" data-business="' + key +
     '" rows="3" maxlength="15000" placeholder="SELECT … AS bucket, … AS value FROM … GROUP BY bucket"></textarea></label>').join("");
   $("#business-panel").open = false;
@@ -771,7 +772,12 @@ function detailTable(rows, showDetails = true, offset = 0, order = "descending")
 }
 
 function renderMetricEvidence(metric, result) {
+  const spec = definitions[metric];
+  const version = spec.legacy ? "旧版记录未保存完整指标配置，名称和格式按可用信息还原。" :
+    spec.version ? "口径版本 " + spec.version.slice(0,12) + " · 绝对容差 " + spec.tolerance.absolute +
+      " · 相对容差 " + spec.tolerance.relative + " · 重要性阈值 " + spec.materiality : "";
   return '<article class="evidence-item"><h4>' + esc(labels[metric]) + "</h4>" +
+    (version ? "<small>" + esc(version) + "</small>" : "") +
     (result.blocked ? '<p class="issue">' + esc(result.blocked) + "</p>" : "") +
     documentProof(result.evidence) + detail("校验 SQL", result.sql) +
     detail("模拟报表 SQL", result.actual_sql) + "</article>";
@@ -946,7 +952,7 @@ function syncAgentOptions() {
   $("#agent-settings").hidden = Boolean(selected);
   $("#agent-settings").textContent = cloudConfig ? "切换全局模型" : "设置全局模型";
   $("#agent-start").disabled = control.disabled || (!selected && !cloudConfig);
-  $("#agent-destination").textContent = "只发送重要或阻断分组的偏差样例、指标汇总和证据摘要。不会发送整本 Excel、下钻明细、判定备注或业务 SQL 原文。";
+  $("#agent-destination").textContent = "预计请求 1 次，校验失败最多重试 1 次，云端可能额外计费。只发送重要或阻断分组的偏差样例、指标汇总和证据摘要。不会发送整本 Excel、下钻明细、判定备注或业务 SQL 原文。";
 }
 
 function bindAgent(id) {
@@ -965,11 +971,12 @@ function bindAgent(id) {
     $("#agent-prior").innerHTML = Object.values(state.previous_decisions || {}).map((d) =>
       '<p class="mapping-note">' + esc(labels[d.metric]) + " · 上次对该指标结论的处理是" +
       esc(d.decision) + "（#" + esc(d.run_id) + "，仅供参考）</p>").join("");
+    const usage = state.calls ? " · 实际请求 " + state.calls + " 次（含重试 " + state.retries + " 次）" : "";
     if (state.status === "running") {
       output.textContent = (state.source || "Agent") + " 正在后台整理原因，可以继续使用看板。";
       agentPoll = setTimeout(refresh, 1700);
     } else if (state.status === "done") {
-      output.innerHTML = '<p>本次诊断来源 · ' + esc(state.source) + '</p>' +
+      output.innerHTML = '<p>本次诊断来源 · ' + esc(state.source + usage) + '</p>' +
         state.items.map((item, index) => '<article class="agent-result" data-index="' + index +
         '" data-rejected="' + (item.review?.decision === "驳回") + '"><strong>' + esc(labels[item.metric]) +
         '</strong>' + (item.confidence ? ' <span class="agent-confidence">置信度　' + esc(item.confidence) + '</span>' : '') +
@@ -1014,7 +1021,7 @@ function bindAgent(id) {
         }
       };
     } else if (state.status === "failed") {
-      output.textContent = state.error;
+      output.textContent = state.error + usage;
     } else {
       output.textContent = "诊断完成后可逐项核对证据、采纳或驳回，也可带着问题深入分析原始数据。";
     }
@@ -1108,6 +1115,10 @@ function reviewOverview(result, rows) {
 
 function showReport(result, initial = false) {
   report = result;
+  // A historical definition must never appear in the active import/approval form.
+  const snapshot = result.metric_snapshot || Object.values(activeDefinitions);
+  definitions = Object.fromEntries(snapshot.map(item => [item.key, item]));
+  labels = Object.fromEntries(snapshot.map(item => [item.key, item.label]));
   const root = $("#results");
   const metrics = Object.values(result.metrics);
   const rows = auditRows(result);
@@ -1380,7 +1391,7 @@ $("#run").addEventListener("click", async () => {
     if (!rule.querySelector(".approved").checked) continue;
     const empty = [...rule.querySelectorAll("[data-field]")].find((item) => !item.value.trim());
     if (empty) {
-      errorBox.textContent = "请先补全" + labels[rule.dataset.metric] + "的「" + fields[empty.dataset.field].label + "」。";
+      errorBox.textContent = "请先补全" + activeLabels[rule.dataset.metric] + "的「" + fields[empty.dataset.field].label + "」。";
       empty.focus();
       empty.setCustomValidity(errorBox.textContent);
       empty.reportValidity();
@@ -1407,7 +1418,7 @@ $("#run").addEventListener("click", async () => {
       payload.report_sql = Object.fromEntries([...document.querySelectorAll("[data-business]")]
         .filter((input) => input.value.trim()).map((input) => [input.dataset.business, input.value]));
       const missing = Object.keys(payload.report_sql).filter((key) => !rules[key]);
-      if (missing.length) throw new Error("请先勾选已填写 SQL 的指标，或清空对应查询。涉及 " + missing.map(k => labels[k]).join("、"));
+      if (missing.length) throw new Error("请先勾选已填写 SQL 的指标，或清空对应查询。涉及 " + missing.map(k => activeLabels[k]).join("、"));
     }
     payload.mapping = currentMapping();
     showReport(await api("/api/run", payload));
@@ -1421,8 +1432,8 @@ $("#run").addEventListener("click", async () => {
   }
 });
 function setMetricList(metrics) {
-  labels = Object.fromEntries(metrics.map(item => [item.key, item.label]));
-  definitions = Object.fromEntries(metrics.map(item => [item.key, item]));
+  activeLabels = Object.fromEntries(metrics.map(item => [item.key, item.label]));
+  activeDefinitions = Object.fromEntries(metrics.map(item => [item.key, item]));
 }
 
 $("#add").disabled = true;
@@ -1471,9 +1482,121 @@ api("/api/config").then(async (config) => {
     generate.disabled = false;
     review.hidden = true;
     checks.replaceChildren();
+    sample.replaceChildren();
     $("#metric-sql").textContent = message.textContent = "";
   }
-  $("#new-metric").onclick = () => dialog.showModal();
+  const catalog = $("#catalog-dialog"), list = $("#catalog-list"), status = $("#catalog-status");
+  const preview = $("#metric-preview"), sample = $("#metric-sample");
+  let entries = [], editing = null;
+
+  function openEditor(item, resume = false) {
+    catalog.close();
+    resetReview();
+    form.reset();
+    editing = item?.key && item.version ? {key:item.key, version:item.version} : null;
+    $("#metric-title").textContent = resume ? "审核指标草稿" : editing ? "修订指标" : "新增指标";
+    for (const key of ["label", "description", "grain", "column"]) {
+      if (item?.[key]) form.elements.namedItem(key).value = item[key];
+    }
+    dialog.showModal();
+    if (resume) showDraft(item);
+  }
+  function showDraft(result) {
+    draft = result;
+    $("#metric-sql").textContent = draft.sql;
+    for (const [key, text] of Object.entries(draft.checks)) {
+      const label = document.createElement("label"), box = document.createElement("input");
+      label.className = "check";
+      box.type = "checkbox";
+      box.name = key;
+      label.append(box, text);
+      checks.append(label);
+    }
+    preview.disabled = !imported;
+    sample.textContent = imported ? "仅在本机试算，不生成稽核记录。" : "请先导入工作簿，再从指标管理继续审核并试算。";
+    message.textContent = result.operation + " · 草稿自生成起保留 30 分钟，尚未写入配置。";
+    review.hidden = false;
+    review.scrollIntoView({block:"nearest"});
+  }
+  preview.onclick = async () => {
+    if (!draft || !imported) return;
+    const id = draft.id;
+    preview.disabled = true;
+    sample.textContent = "正在本机试算…";
+    try {
+      const result = await api("/api/metrics/preview", {id, path:imported.path, mapping:currentMapping(),
+        version:imported.version, document:imported.document});
+      if (id !== draft?.id) return;
+      sample.innerHTML = "试算 " + result.count + " 组 · 最多展示前 10 组，未与报表核对" +
+        table(["分组","试算值"], result.sample.map(row=>cells(row)));
+    } catch (error) { if (id === draft?.id) sample.textContent = error.message; }
+    finally { if (id === draft?.id) preview.disabled = false; }
+  };
+  function description(item) {
+    const fields = item.rule_fields?.map(key => fieldsLabel(key)).join("、");
+    return "<p>" + esc(item.description || fields || "未填写口径描述") + "</p>" +
+      (item.sql ? "<pre>" + esc(item.sql) + "</pre>" : item.builtin ? "<small>内置指标只读。实际 SQL 随确认口径生成，可在稽核报告中查看。</small>" : "");
+  }
+  function fieldsLabel(key) { return fields[key]?.label || key; }
+  function renderCatalog() {
+    const filter = $("#catalog-filter").value, search = $("#catalog-search").value.trim().toLowerCase();
+    const action = (type, text, revision="") => '<button type="button" data-action="' + type +
+      '" data-revision="' + esc(revision) + '">' + text + '</button>';
+    list.innerHTML = entries.map((item,i) => {
+      if ((filter && item.status !== filter) || ![item.label,item.column].join(" ").toLowerCase().includes(search)) return "";
+      const pending = item.status === "draft", disabled = item.status === "disabled";
+      const history = [...(item.history || [])].reverse();
+      const controls = item.builtin ? "" : pending ?
+        (item.id ? action("resume","继续审核") + action("discard","丢弃草稿") : action("redraft","重新起草")) :
+        action("edit","修订口径") + action("toggle",disabled ? "重新启用" : "停用");
+      return '<details data-entry="' + i + '"><summary><strong>' + esc(item.label || item.key) + '</strong><small>' +
+        esc([item.builtin ? "内置" : item.operation || "自定义",item.grain,item.column,pending ? "" : "v"+item.revision]
+          .filter(Boolean).join(" · ")) + '</small><span class="badge ' + (pending ? "notice" : disabled ? "warn" : "ok") + '">' +
+        (pending ? "待审核" : disabled ? "已停用" : "已启用") + "</span></summary>" + description(item) +
+        '<div class="catalog-actions">' + controls + '</div>' +
+        history.map(prior => '<details><summary>v' + esc(prior.revision || 1) + " · " + esc(prior.label) + " · " +
+          esc(prior.operation || "初始版本") + " · " + esc(prior.column) + " · " + esc(prior.updated ? localTime(prior.updated) : "") +
+          "</summary>" + description(prior) + action("restore","恢复此口径并审核",prior.revision || 1) + "</details>").join("") +
+        "</details>";
+    }).join("") || "<p>没有符合条件的指标。</p>";
+  }
+  async function loadCatalog(note="") {
+    list.replaceChildren();
+    status.textContent = "正在读取本地指标…";
+    try {
+      const data = await api("/api/metrics");
+      entries = [...data.drafts, ...data.metrics];
+      renderCatalog();
+      status.textContent = note || "共 " + entries.length + " 项 · 展开查看口径与版本，草稿仅在本次服务中保留 30 分钟。";
+    } catch (error) { status.textContent = error.message; }
+  }
+  $("#manage-metrics").onclick = () => { catalog.showModal(); loadCatalog(); };
+  $("#catalog-filter").onchange = $("#catalog-search").oninput = renderCatalog;
+  $("#catalog-close").onclick = () => catalog.close();
+  $("#catalog-add").onclick = $("#new-metric").onclick = () => openEditor(null);
+  list.onclick = async event => {
+    const button = event.target.closest("button[data-action]");
+    if (!button) return;
+    const item = entries[button.closest("[data-entry]").dataset.entry];
+    const action = button.dataset.action;
+    if (action === "edit" || action === "resume") return openEditor(item, action === "resume");
+    if (action === "redraft") return openEditor({...item,key:null});
+    const identity = {key:item.key, version:item.version};
+    button.disabled = true;
+    try {
+      if (action === "restore") {
+        const saved = await api("/api/metrics/restore", {...identity,revision:Number(button.dataset.revision)});
+        if (catalog.open) openEditor(saved,true);
+      } else if (action === "discard" && confirm("丢弃这份未批准的草稿？")) {
+        await api("/api/metrics/discard",{id:item.id});
+        await loadCatalog("已丢弃草稿。");
+      } else if (action === "toggle" && confirm(button.textContent + "「" + item.label + "」？历史报告会保留。")) {
+        await api("/api/metrics/change",{...identity,status:item.status === "disabled" ? "approved" : "disabled"});
+        await loadCatalog("已保存并备份。请重新导入工作簿，载入最新指标。");
+      }
+    } catch (error) { status.textContent = error.message; }
+    finally { button.disabled = false; }
+  };
   $("#metric-close").onclick = () => dialog.close();
   dialog.oncancel = event => { if (saving) event.preventDefault(); };
   dialog.onclose = resetReview;
@@ -1485,22 +1608,10 @@ api("/api/config").then(async (config) => {
     generate.disabled = true;
     message.textContent = "正在起草并检查 SQL…";
     try {
-      const result = await api("/api/metrics/draft", {...Object.fromEntries(new FormData(form)),
+      const result = await api("/api/metrics/draft", {...Object.fromEntries(new FormData(form)), ...editing,
         ...(cloudConfig ? {cloud: cloudConfig} : {})});
       if (request !== version) return;
-      draft = result;
-      $("#metric-sql").textContent = draft.sql;
-      for (const [key, text] of Object.entries(draft.checks)) {
-        const label = document.createElement("label"), box = document.createElement("input");
-        label.className = "check";
-        box.type = "checkbox";
-        box.name = key;
-        label.append(box, text);
-        checks.append(label);
-      }
-      message.textContent = "草稿仅保留 30 分钟，尚未写入配置。";
-      review.hidden = false;
-      review.scrollIntoView({block: "nearest"});
+      showDraft(result);
     } catch (error) {
       if (request === version) message.textContent = error.message;
     } finally {
@@ -1520,7 +1631,10 @@ api("/api/config").then(async (config) => {
       const result = await api("/api/metrics/approve", {id: draft.id, confirmed});
       form.reset();
       resetReview();
-      message.textContent = "已批准。备份位于 " + result.backup + "。请重新导入工作簿，再勾选新指标。";
+      editing = null;
+      $("#metric-title").textContent = "新增指标";
+      message.textContent = "已批准 v" + result.revision + (result.status === "disabled" ? "，仍为停用状态" : "") +
+        "。备份位于 " + result.backup + "。请重新导入工作簿。";
     } catch (error) {
       message.textContent = error.message;
     } finally {
@@ -1588,7 +1702,9 @@ function fmt(n, digits = 2) {
 }
 function measure(metric, value, delta = false) {
   if (value == null || !Number.isFinite(+value)) return "—";
-  const unit = {conversion: delta ? " 个百分点" : "%", gmv: " 元", orders: " 单", units: " 件"}[metric] || "";
+  const storedUnit = definitions[metric].unit;
+  const unit = metric === "conversion" ? (delta ? " 个百分点" : "%") :
+    (["元","单","件"].includes(storedUnit) ? " " + storedUnit : "");
   return (delta && value > 0 ? "+" : "") +
     fmt(metric === "conversion" ? value * 100 : value, metric === "conversion" ? 4 : definitions[metric].precision) + unit;
 }

@@ -29,9 +29,7 @@ def findings(run):
     def add(metric, category, message):
         items.append({"metric": metric, "category": category, "message": message})
 
-    for metric in audit.METRICS:
-        if metric not in run["rules"]:
-            continue
+    for metric in audit.run_definitions(run):
         result = run["metrics"][metric]
         if result.get("blocked"):
             add(metric, "未完成", result["blocked"])
@@ -75,8 +73,9 @@ def clean(value):
 
 
 def render(run, review=None):
-    metrics = [(k, run["metrics"][k]) for k in audit.METRICS if k in run["rules"]]
-    label = {k: m[0] for k, m in audit.METRICS.items()}
+    definitions = audit.run_definitions(run)
+    metrics = [(k, run["metrics"][k]) for k in definitions]
+    label = {k: spec["label"] for k, spec in definitions.items()}
     lines = [f'# 指标口径稽核报告 · #{run["id"]}', "",
              f'{clean(run["name"])} · {run["created"]} · {clean(run["engine"])}', "",
              "报表差额按报表值减重算值计算。各指标使用各自单位，转化率以小数表示。", ""]
@@ -150,7 +149,14 @@ def render(run, review=None):
               "、".join(p["buckets"]), p["title"] + "。" + p["note"]) for p in proof])
     for key, metric in metrics:
         lines.extend(["## " + clean(label[key]), ""])
-        for name, doc in metric["evidence"].items():
+        spec = definitions[key]
+        if spec.get("legacy"):
+            lines.extend(["旧版记录未保存完整指标配置，名称和格式按可用信息还原。", ""])
+        else:
+            tolerance = spec["tolerance"]
+            lines.extend([f'口径版本 {spec["version"][:12]} · 绝对容差 {tolerance["absolute"]} · '
+                          f'相对容差 {tolerance["relative"]} · 重要性阈值 {spec["materiality"]}', ""])
+        for name, doc in metric.get("evidence", {}).items():
             lines.append(f'- {clean(name)} · {clean(doc["cell"])} · {clean(doc["text"])}')
         lines.append("")
         business = metric.get("sql_checks", {}).get("business", {})

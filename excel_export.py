@@ -10,7 +10,7 @@ from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from audit import DEFINITIONS, METRICS
+from audit import run_definitions
 from evidence import collect
 import agent_review
 
@@ -95,6 +95,7 @@ def selected_rows(run, selection):
 
 
 def build_export(run, selection, review=None):
+    definitions = run_definitions(run)
     rows = selected_rows(run, selection)
     evidence = collect(run)
     evidence_ids = set()
@@ -111,16 +112,16 @@ def build_export(run, selection, review=None):
             states = "、".join(dict.fromkeys(item["state"] for item in candidates))
             reasons = "\n".join(f"{item['title']}（{item['id']}）" for item in candidates)
             if row["difference"] is not None:
-                difference = float(row["difference"]) if DEFINITIONS[metric]["precision"] else int(row["difference"])
+                difference = float(row["difference"]) if definitions[metric]["precision"] else int(row["difference"])
             else:
                 difference = None
             current, previous = row.get("judgment", {}), row.get("previous_judgment")
             add_row(sheet, index, (
-                METRICS[metric][0], row["bucket"], row["status"], row["reported"], row["expected"], difference,
+                definitions[metric]["label"], row["bucket"], row["status"], row["reported"], row["expected"], difference,
                 "\n".join(row["cells"]), states, reasons, current.get("verdict"), current.get("note"),
                 f"#{previous['run_id']} {previous['verdict']} {previous['note']}" if previous else None,
                 accepted.get(metric),
-            ), widths, DEFINITIONS[metric]["excel_format"])
+            ), widths, definitions[metric]["excel_format"])
         sheet.auto_filter.ref = f"B7:N{7 + len(rows)}"
         if any(row.get("drilldown") for _, row in rows):
             details = book.create_sheet("偏差下钻")
@@ -134,7 +135,7 @@ def build_export(run, selection, review=None):
                     continue
                 for item in detail["items"] or [{}]:
                     add_row(details, index, (
-                        METRICS[metric][0], row["bucket"], "会话" if metric == "conversion" else "订单",
+                        definitions[metric]["label"], row["bucket"], "会话" if metric == "conversion" else "订单",
                         item.get("id"), detail["measure"], item.get("value"), detail["note"],
                     ), detail_widths)
                     index += 1
@@ -147,7 +148,7 @@ def build_export(run, selection, review=None):
             ), ref_widths)
             chosen = [item for item in evidence if item["id"] in evidence_ids]
             for index, item in enumerate(chosen, 8):
-                add_row(refs, index, (item["id"], METRICS[item["metric"]][0], item["state"], item["title"],
+                add_row(refs, index, (item["id"], definitions[item["metric"]]["label"], item["state"], item["title"],
                                      item["note"], item["sql"]), ref_widths)
             refs.auto_filter.ref = f"B7:G{7 + len(chosen)}"
         items = [item for item in (review or {}).get("items", [])
@@ -158,7 +159,7 @@ def build_export(run, selection, review=None):
             setup_sheet(summary, "Agent 复核建议", "与本次筛查证据相关的复核建议，关联编号见「原因与证据」。",
                         ("指标", "归纳", "优先核对", "证据编号"), widths)
             for index, item in enumerate(items, 8):
-                add_row(summary, index, (METRICS[item["metric"]][0], item["assessment"], item["next_check"],
+                add_row(summary, index, (definitions[item["metric"]]["label"], item["assessment"], item["next_check"],
                                         "、".join(ref for ref in item["evidence_ids"] if ref in evidence_ids)), widths)
         book.save(output)
         return output.getvalue()

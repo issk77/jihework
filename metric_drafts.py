@@ -1,6 +1,7 @@
 """Human-reviewed metric SQL. Drafts exist only in this process until approval."""
 
 from contextlib import closing, contextmanager
+from datetime import datetime, timezone
 import json
 import os
 import re
@@ -54,7 +55,9 @@ def clean(value, limit):
 
 def check_names(spec, metrics):
     names = {header_key(v) for v in ("月份", "品类", "月份归属", "销量")}
-    for m in active(metrics).values():
+    for m in metrics.values():
+        if m.get("status") == "draft":
+            continue
         for field in (m["label"], m["document"], m["column"], *ALIASES.get(m["column"], ())):
             names.add(header_key(field))
     if any(header_key(spec[k]) in names | {""} for k in ("label", "column")):
@@ -124,7 +127,10 @@ def draft(payload, cloud=None):
         raise ValueError("粒度请选择月份或品类。")
     spec = {"label": clean(payload.get("label"), 60), "description": clean(payload.get("description"), 3000),
             "grain": grain, "column": clean(payload.get("column"), 80)}
-    check_names(spec, audit.REGISTRY["metrics"])
+    key, version = payload.get("key"), payload.get("version")
+    if key is not None:
+        custom(key, version)
+    check_names(spec, {k: v for k, v in audit.REGISTRY["metrics"].items() if k != key})
     if not cloud and not model.configured():
         raise ValueError("请先在云端模型设置中配置模型，再起草指标。")
     try:
@@ -146,15 +152,90 @@ def draft(payload, cloud=None):
         raise ValueError(f"指标起草失败，未写入配置。{exc}") from exc
     except Exception as exc:
         raise ValueError("指标起草失败，未写入配置。请检查模型连接和响应格式。") from exc
-    checks = {"identity": f"指标与报表列 · {spec['label']} / {grain} / {spec['column']}",
+    return prepare(spec, key, version, "修订" if key else "新增")
+
+
+def custom(key, version):
+    if key != clean(key, 100):
+        raise ValueError("指标编号无效。")
+    spec = audit.REGISTRY["metrics"].get(key)
+    if key in audit.BUILTINS or not spec or spec.get("status") not in ("approved", "disabled"):
+        raise ValueError("请选择已审核的自定义指标。")
+    if version != audit.fingerprint(spec):
+        raise ValueError("指标版本已变化，请刷新管理中心后重试。")
+    return spec
+
+
+def catalog():
+    metrics = []
+    for key, spec in audit.REGISTRY["metrics"].items():
+        builtin = key in audit.BUILTINS
+        historic = audit.REGISTRY.get("metric_history", {}).get(key, [])
+        metrics.append({**spec, "key": key, "builtin": builtin, "status": spec.get("status", "approved"),
+                        "revision": spec.get("revision", 1), "version": audit.fingerprint(spec),
+                        "history": historic})
+    with _mutex:
+        drafts = [info for expires, info in _pending.values() if expires > monotonic()]
+    return {"metrics": metrics, "drafts": drafts}
+
+
+def prepare(spec, key=None, version=None, operation="新增"):
+    checks = {"identity": f"指标与报表列 · {spec['label']} / {spec['grain']} / {spec['column']}",
               **{k: f"{label} · {spec['review'][k]}" for k, label in FIELDS.items()},
               "sql": "已逐行审核 SQL，确认将它作为本地计算基准"}
     token = secrets.token_urlsafe(24)
+    info = {**spec, "id": token, "key": key, "version": version, "operation": operation,
+            "status": "draft", "checks": checks}
     with _mutex:
         while _pending and (len(_pending) >= 64 or next(iter(_pending.values()))[0] <= monotonic()):
             _pending.pop(next(iter(_pending)))
-        _pending[token] = monotonic() + 1800, spec, checks
-    return {"id": token, "status": "draft", "sql": spec["sql"], "checks": checks}
+        _pending[token] = monotonic() + 1800, info
+    return info
+
+
+def pending(token):
+    item = _pending.get(token)
+    if not item or item[0] <= monotonic():
+        raise ValueError("草稿已过期或已使用，请重新起草。")
+    return item[1]
+
+
+def discard(payload):
+    token = clean(payload.get("id"), 80)
+    with _mutex:
+        pending(token)
+        del _pending[token]
+    return {"discarded": True}
+
+
+def preview(payload, workbook):
+    with _mutex:
+        info = pending(clean(payload.get("id"), 80))
+    for role, fields in info["required"].items():
+        if not audit.fields_present(workbook, role, fields):
+            raise ValueError(f"请先映射 {role} 表及字段 {'、'.join(fields)}。")
+    if not workbook["months"]:
+        raise ValueError("工作簿没有有效稽核期间。")
+    try:
+        with closing(audit.make_db(workbook)) as db:
+            values = audit.query(db, info["sql"])
+    except sqlite3.Error as exc:
+        raise ValueError(f"试算失败：{exc}") from exc
+    return {"count": len(values), "sample": sorted(values.items())[:10]}
+
+
+def restore(payload):
+    key, version = payload.get("key"), payload.get("version")
+    custom(key, version)
+    revision = payload.get("revision")
+    history = audit.REGISTRY.get("metric_history", {}).get(key, [])
+    prior = next((v for v in history if v.get("revision", 1) == revision), None)
+    if type(revision) is not int or not prior:
+        raise ValueError("找不到指定的历史版本。")
+    spec = {field: prior[field] for field in ("label", "column", "grain", "description", "sql", "review", "required")}
+    if inspect_sql(spec) != spec["required"]:
+        raise ValueError("历史 SQL 的源字段已改变，请重新起草。")
+    return prepare(spec, key, version, f"恢复 v{revision}")
 
 
 def approved(spec):
@@ -173,10 +254,12 @@ def persist(path, key, spec):
         registry = json.loads(original.decode("utf-8-sig"))
         if registry != audit.REGISTRY:
             raise ValueError("配置已在其他进程更改，请重启工作台后重新审核。")
-        check_names(spec, registry["metrics"])
-        if key in registry["metrics"] or inspect_sql(spec) != spec["required"]:
-            raise ValueError("指标重复或字段校验失败。")
+        check_names(spec, {k: v for k, v in registry["metrics"].items() if k != key})
+        if inspect_sql(spec) != spec["required"]:
+            raise ValueError("字段校验失败。")
         audit.metric_thresholds()
+        if key in registry["metrics"]:
+            registry.setdefault("metric_history", {}).setdefault(key, []).append(registry["metrics"][key])
         registry["metrics"][key] = spec
         active(registry["metrics"])
         content = (json.dumps(registry, ensure_ascii=False, indent=2, allow_nan=False) + "\n").encode()
@@ -189,7 +272,7 @@ def persist(path, key, spec):
                 os.fsync(tmp.fileno())
             if json.loads(temp.read_bytes()) != registry:
                 raise ValueError("配置回读校验失败。")
-            backup = path.parent / "data" / "metric-backups" / (key + ".json")
+            backup = path.parent / "data" / "metric-backups" / (secrets.token_hex(12) + ".json")
             backup.parent.mkdir(parents=True, exist_ok=True)
             with backup.open("xb") as out:
                 out.write(original)
@@ -201,33 +284,59 @@ def persist(path, key, spec):
         except BaseException:
             temp.unlink(missing_ok=True)
             raise
-        return backup
+        return backup, registry
+
+
+def save_change(key, spec, previous, operation, publish):
+    spec = {**spec, "revision": previous.get("revision", 1) + 1 if previous else 1,
+            "updated": datetime.now(timezone.utc).isoformat(timespec="seconds"), "operation": operation}
+    try:
+        backup, registry = persist(audit.REGISTRY_FILE, key, spec)
+    except (OSError, sqlite3.Error) as exc:
+        raise ValueError("配置锁定、备份或写入失败，原文件未更改。") from exc
+    publish(registry)
+    return {"key": key, "status": spec["status"], "revision": spec["revision"],
+            "backup": str(backup.relative_to(audit.REGISTRY_FILE.parent))}
+
+
+@contextmanager
+def writing():
+    with _gate:
+        if not _gate.wait_for(lambda: not _readers, timeout=5):
+            raise ValueError("工作台正在处理其他请求，请稍后重试审批。")
+        with _mutex:
+            yield
+
+
+def change(payload, publish):
+    with writing():
+        key, status = payload.get("key"), payload.get("status")
+        spec = custom(key, payload.get("version"))
+        if status not in ("approved", "disabled") or spec["status"] == status:
+            raise ValueError("请选择有效的启用或停用操作。")
+        return save_change(key, {**spec, "status": status}, spec,
+                           "启用" if status == "approved" else "停用", publish)
 
 
 def approve(payload, publish):
     token = clean(payload.get("id"), 80)
-    with _gate:
-        if not _gate.wait_for(lambda: not _readers, timeout=5):
-            raise ValueError("工作台正在处理其他请求，请稍后重试审批。")
-        return _commit(token, payload, publish)
-
-
-def _commit(token, payload, publish):
-    with _mutex:
-        item = _pending.get(token)
-        if not item or item[0] <= monotonic():
-            raise ValueError("草稿已过期或已使用，请重新起草。")
-        _, spec, checks = item
+    with writing():
+        info = pending(token)
         confirmed = payload.get("confirmed")
         if (payload.keys() != {"id", "confirmed"} or not isinstance(confirmed, dict)
-                or confirmed.keys() != checks.keys() or not all(v is True for v in confirmed.values())):
+                or confirmed.keys() != info["checks"].keys() or not all(v is True for v in confirmed.values())):
             raise ValueError("请逐项确认所有口径和 SQL。")
-        key = "custom_" + secrets.token_hex(8)
-        definition = approved(spec)
-        try:
-            backup = persist(audit.REGISTRY_FILE, key, definition)
-        except (OSError, sqlite3.Error) as exc:
-            raise ValueError("配置锁定、备份或写入失败，原文件未更改。") from exc
-        publish(key, definition)
+        key = info["key"]
+        previous = custom(key, info["version"]) if key else None
+        if key is None:
+            key = "custom_" + secrets.token_hex(8)
+            if key in audit.REGISTRY["metrics"]:
+                raise ValueError("指标编号重复，请重试。")
+        definition = approved({field: info[field] for field in
+                               ("label", "column", "grain", "description", "sql", "review", "required")})
+        if previous:
+            for field in ("status", "tolerance", "materiality"):
+                definition[field] = previous[field]
+        result = save_change(key, definition, previous, info["operation"], publish)
         del _pending[token]
-        return {"key": key, "status": "approved", "backup": str(backup.relative_to(audit.REGISTRY_FILE.parent))}
+        return result

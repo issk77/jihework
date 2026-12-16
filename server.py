@@ -10,7 +10,8 @@ import json
 from pathlib import Path
 import socket
 import sqlite3
-from threading import Thread
+from threading import Lock, Thread
+from hashlib import file_digest
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
 from urllib.request import ProxyHandler, build_opener
@@ -58,13 +59,25 @@ def display_metric(key, spec):
 DISPLAY = [display_metric(key, spec) for key, spec in audit.DEFINITIONS.items()]
 
 
-def publish_metric(key, spec):
-    audit.REGISTRY["metrics"][key] = audit.DEFINITIONS[key] = spec
-    audit.METRICS[key] = (spec["label"], spec["document"], spec["report"], spec["column"], spec["precision"], ())
-    audit.REPORTS[spec["report"]].append(spec["column"])
-    layout.SIGNATURES[spec["report"]] = (spec["grain"],)
-    LABELS[key] = spec["label"]
-    DISPLAY.append(display_metric(key, spec))
+def publish_metric(registry):
+    # Keep shared dictionaries in place for modules that imported their references.
+    audit.REGISTRY.update(registry)
+    definitions = audit.active(registry["metrics"])
+    audit.DEFINITIONS.clear()
+    audit.DEFINITIONS.update(definitions)
+    audit.METRICS.clear()
+    LABELS.clear()
+    DISPLAY.clear()
+    for role, columns in audit.REPORTS.items():
+        del columns[1:]
+    for key, spec in definitions.items():
+        audit.METRICS[key] = (spec["label"], spec["document"], spec["report"], spec["column"],
+                              spec["precision"], tuple(spec["related"]))
+        audit.REPORTS[spec["report"]].append(spec["column"])
+        LABELS[key] = spec["label"]
+        DISPLAY.append(display_metric(key, spec))
+    for role, columns in audit.REPORTS.items():
+        layout.SIGNATURES[role] = tuple(columns) if len(columns) == 2 else (columns[0],)
 
 
 VERDICTS = agent_review.VERDICTS
@@ -86,6 +99,35 @@ def running_instance(port):
         return ""
     except (URLError, OSError):
         return None
+
+
+class WorkbookCache:
+    """Keep only the last parsed workbook per server. Never cache audit decisions or SQL results."""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.key = self.workbook = None
+        self.mappings = set()
+
+    def load(self, raw_path, mapping=None):
+        path = audit.excel_path(raw_path).resolve()
+
+        def digest():
+            with path.open("rb") as f:
+                return file_digest(f, "sha256").digest()
+
+        with self.lock:
+            key = (path, digest(), audit.fingerprint(audit.DEFINITIONS))
+            if key != self.key or audit.encode(mapping) not in self.mappings:
+                book = audit.load_input(str(path), mapping)
+                if digest() != key[1]:
+                    raise ValueError("读取期间 Excel 文件已变化，请重新导入。")
+                # The browser sends every resolved role on run, including explicit nulls.
+                explicit = {role: book["layout"].get(role) for role in audit.ROLE_FIELDS}
+                self.mappings = {audit.encode(mapping), audit.encode(explicit)}
+                self.key, self.workbook = key, book
+            # Only user-supplied document supplements mutate input data.
+            return {**self.workbook, "documents": self.workbook["documents"].copy()}
 
 
 class DashboardServer(ThreadingHTTPServer):
@@ -338,8 +380,11 @@ def get_history(path, run_id=None):
             raise ValueError("没有这条运行记录。")
         result = {"id": run_id, **json.loads(row["result"])}
         attach_verdicts(db, result)
+    if "metric_snapshot" not in result:
+        result["metric_snapshot"] = list(audit.run_definitions(result).values())
     if "prompt" not in result:
-        result["prompt"] = audit.codex_prompt(result["months"], result["rules"])
+        known = {k: v for k, v in result["rules"].items() if k in audit.METRICS}
+        result["prompt"] = audit.codex_prompt(result["months"], known)
         for metric in result["metrics"].values():
             for item in metric.get("rows", []):
                 item["reason"] = audit.row_reason(item, metric)
@@ -357,7 +402,8 @@ def check_exploration(history, run_id, workbook):
 
 
 def input_version(workbook):
-    return audit.fingerprint({key: workbook[key] for key in ("source_hash", "reports", "documents", "layout")})
+    data = {key: workbook[key] for key in ("source_hash", "reports", "documents", "layout")}
+    return audit.fingerprint({**data, "definitions": audit.DEFINITIONS})
 
 
 def saved_rules(path, workbook):
@@ -421,6 +467,8 @@ class Dashboard(BaseHTTPRequestHandler):
                                 "metrics": DISPLAY, "fields": audit.FIELDS,
                                 "agents": providers, "last_path": last_file(self.server.history_path),
                                 "instance_id": instance_id(self.server.history_path)})
+            elif path == "/api/metrics":
+                self.send_json(metric_drafts.catalog())
             elif path == "/api/cloud/profiles":
                 self.send_json(cloud_profiles.profiles(self.server.history_path))
             elif path == "/api/history":
@@ -451,10 +499,16 @@ class Dashboard(BaseHTTPRequestHandler):
             self.send_json({"error": f"读取运行记录失败：{error}"}, 500)
 
     def do_POST(self):
-        if self.path == "/api/metrics/approve":
+        if self.path in ("/api/metrics/approve", "/api/metrics/change"):
             return self.process_post()
         with metric_drafts.reading():
             self.process_post()
+
+    def load_input(self, payload):
+        if not isinstance(payload.get("path"), str):
+            raise ValueError("请先导入工作簿。")
+        cache = vars(self.server).setdefault("workbook_cache", WorkbookCache())
+        return cache.load(payload["path"], payload.get("mapping"))
 
     def process_post(self):
         if not self.local_request():
@@ -473,6 +527,22 @@ class Dashboard(BaseHTTPRequestHandler):
             history = self.server.history_path
             if self.path == "/api/metrics/approve":
                 self.send_json(metric_drafts.approve(payload, publish_metric))
+                return
+            if self.path == "/api/metrics/change":
+                self.send_json(metric_drafts.change(payload, publish_metric))
+                return
+            if self.path == "/api/metrics/restore":
+                self.send_json(metric_drafts.restore(payload))
+                return
+            if self.path == "/api/metrics/discard":
+                self.send_json(metric_drafts.discard(payload))
+                return
+            if self.path == "/api/metrics/preview":
+                workbook = self.load_input(payload)
+                definition_checks.supplement(workbook, payload.get("document", ""), audit.DEFINITIONS)
+                if payload.get("version") != input_version(workbook):
+                    raise ValueError("文件或指标配置已变化，请重新导入。")
+                self.send_json(metric_drafts.preview(payload, workbook))
                 return
             if self.path == "/api/metrics/draft":
                 cloud = agent_adapters.cloud_settings(cloud_profiles.resolve(history, payload["cloud"])) if "cloud" in payload else None
@@ -498,7 +568,7 @@ class Dashboard(BaseHTTPRequestHandler):
                 raise ValueError("请填写 Excel 路径。")
             if self.path in ("/api/cloud/preview", "/api/cloud/analyze"):
                 if self.path == "/api/cloud/preview" and "explore_run" in payload:
-                    current = audit.load_input(payload["path"], payload.get("mapping"))
+                    current = self.load_input(payload)
                     check_exploration(history, payload["explore_run"], current)
                 self.send_json(cloud_workbook.process(payload, send=self.path == "/api/cloud/analyze"))
                 return
@@ -511,7 +581,7 @@ class Dashboard(BaseHTTPRequestHandler):
             if self.path not in {"/api/import", "/api/run"}:
                 self.send_json({"error": "找不到操作。"}, 404)
                 return
-            workbook = audit.load_input(payload["path"], payload.get("mapping"))
+            workbook = self.load_input(payload)
             definition_checks.supplement(workbook, payload.get("document", ""), audit.DEFINITIONS)
             enabled = payload.get("model") is True
             cloud = agent_adapters.cloud_settings(payload["cloud"]) if enabled and "cloud" in payload else None
@@ -548,7 +618,7 @@ class Dashboard(BaseHTTPRequestHandler):
                 })
                 return
             if payload.get("version") != input_version(workbook):
-                raise ValueError("Excel 内容已变更，请重新读入并确认口径。")
+                raise ValueError("Excel 内容已变更或指标配置已更新，请重新读入并确认口径。")
             if not isinstance(payload.get("rules"), dict):
                 raise ValueError("请提交已确认的口径。")
             mode = payload.get("mode")
@@ -594,12 +664,14 @@ class Dashboard(BaseHTTPRequestHandler):
                 if not active:
                     raise ValueError("请先启用全局模型，或在高级选项中选择本次诊断工具。")
                 cloud = cloud_profiles.resolve(history, active)
-            self.send_json(agent_review.start(history, agent_review.task(run), provider, cloud))
+            self.send_json(agent_review.start(history, agent_review.task(run), provider, cloud,
+                                              definitions=audit.run_definitions(run)))
         else:
             if self.path == "/api/agent/decision":
                 agent_review.decide(history, run, payload)
             else:
-                agent_review.save(history, run["id"], payload.get("result"), agent_review.task(run))
+                agent_review.save(history, run["id"], payload.get("result"), agent_review.task(run),
+                                  definitions=audit.run_definitions(run))
             self.send_json(agent_review.review_state(history, run))
 
 

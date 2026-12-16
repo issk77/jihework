@@ -25,6 +25,7 @@
         <a class="report-nav" href="#evidence-section" hidden><i class="icon target-icon"></i>偏差证据</a>
         <a class="report-nav" href="#agent-panel" hidden><i class="icon chat-icon"></i>AI 偏差诊断</a>
         <small>管理</small>
+        <button type="button" id="manage-metrics"><i class="icon rows-icon"></i>指标管理</button>
         <button type="button" id="new-metric"><i class="icon plus-icon"></i>新增指标</button>
         <button type="button" id="cloud-settings"><i class="icon cloud-icon"></i>云端模型设置</button>
       </nav>
@@ -44,6 +45,19 @@
         <button type="button" id="add" class="primary"><i class="icon plus-icon"></i>添加文件</button>
       </div>
     </section>
+    <dialog id="catalog-dialog" aria-labelledby="catalog-title">
+      <div class="section-title"><h2 id="catalog-title">指标管理</h2><button type="button" id="catalog-close">关闭</button></div>
+      <div class="catalog-tools">
+        <select id="catalog-filter" aria-label="按指标状态筛选">
+          <option value="">全部指标</option><option value="draft">待审核</option>
+          <option value="approved">已启用</option><option value="disabled">已停用</option>
+        </select>
+        <input id="catalog-search" type="search" placeholder="查找指标或报表列" aria-label="查找指标或报表列">
+        <button type="button" id="catalog-add" class="primary">新增指标</button>
+      </div>
+      <p id="catalog-status" role="status"></p>
+      <div id="catalog-list"></div>
+    </dialog>
     <dialog id="metric-dialog" aria-labelledby="metric-title">
       <div class="section-title"><h2 id="metric-title">新增指标</h2><button type="button" id="metric-close">关闭</button></div>
       <form id="metric-draft">
@@ -58,6 +72,8 @@
         <h3>审核 SQL 全文</h3>
         <pre id="metric-sql"></pre>
         <p class="check-list">批准后，这条 SQL 将成为本地重算基准。工作台只检查查询结构和读取权限，业务口径是否正确取决于你的人工审核。发现问题请修改描述并重新起草。</p>
+        <button type="button" id="metric-preview">在当前工作簿试算</button>
+        <div id="metric-sample" role="status"></div>
         <div id="metric-confirmations"></div>
         <button type="button" class="primary" id="metric-approve" disabled>批准并保存到 metrics.json</button>
       </section>

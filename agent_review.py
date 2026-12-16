@@ -10,9 +10,9 @@ from threading import Thread
 from time import time
 from uuid import uuid4
 
-from audit import METRICS, FIELDS, encode, fingerprint
+from audit import FIELDS, encode, fingerprint, run_definitions
 from agent_adapters import TIMEOUT, InvalidReply, adapters, cloud_settings, run_adapter
-from model_numbers import validate_numbers
+from model_numbers import validate_review
 from evidence import collect
 
 
@@ -26,7 +26,7 @@ INSTRUCTION = """你为指标稽核报告整理优先排查事项。输入 JSON 
 提示级仅计数，不作归因。人工判定计数不证明原因。所有引用都为已确认时才可使用已确认、确定、已核实等断言。不要填写 confidence。
 每个指标最多一条，保留对业务方有用的归纳和一个具体的下一步核对项。只引用输入给出的 evidence_ids，保持原有证据强度。
 用业务人员能看懂的短句。assessment 先说哪个分组偏高、偏低或缺行，再说可能原因，尽量在 70 字内。
-保留关键数字与单位，证据不足就直说。next_check 用动词开头，尽量在 40 字内说清核对哪两个字段或口径。正文不要重复证据编号。
+仅使用本指标所引证据覆盖的分组和对应字段。分组名照录，组数用组，金额用元，销量用件，转化率差额用百分点。证据不足就直说。next_check 用动词开头，尽量在 40 字内说清核对哪两个字段或口径。正文不要重复证据编号。
 返回纯 JSON 对象，形如 {"run_id":123,"task_id":"输入给出的值","items":[{"metric":"输入中的指标键","assessment":"简短归纳","next_check":"具体核对操作","evidence_ids":["该指标的证据编号"]}]}。不要使用 Markdown 代码围栏。"""
 
 
@@ -57,7 +57,7 @@ def check_evidence(metric, result):
 def task(run):
     payload = {"run_id": run["id"], "metrics": {}, "evidence": []}
     eligible = {}
-    for key, metric in METRICS.items():
+    for key, metric in run_definitions(run).items():
         result = run["metrics"].get(key, {})
         rows = result.get("rows", [])
         verdicts = dict.fromkeys(VERDICTS, 0)
@@ -82,7 +82,7 @@ def task(run):
                       reverse=True)
         eligible[key] = {r["bucket"] for r in examples}
         payload["metrics"][key] = {
-            "label": metric[0], "anomalies": len(examples) + hints, "hint_count": hints,
+            "label": metric["label"], "anomalies": len(examples) + hints, "hint_count": hints,
             "eligible_count": len(examples), "example_deltas": examples[:20], "verdict_counts": verdicts,
         }
         payload["evidence"].extend(checks)
@@ -102,7 +102,7 @@ def task(run):
     return payload
 
 
-def validate(reply, payload):
+def validate(reply, payload, *, definitions=None):
     if (not isinstance(reply, dict) or reply.get("run_id") != payload["run_id"]
             or reply.get("task_id") != payload["task_id"] or not isinstance(reply.get("items"), list)):
         raise ValueError("Agent 回传结果与当前运行不匹配，或缺少指定的 JSON 字段。")
@@ -137,10 +137,14 @@ def validate(reply, payload):
         items.append({**data, "metric": metric, "evidence_ids": list(dict.fromkeys(keys))})
     if not items:
         raise ValueError("Agent 没有返回可整合的原因。")
-    # IDs identify a job or a reference. Their digits are not audit measurements.
-    source = {k: v for k, v in payload.items() if k not in ("run_id", "task_id")}
-    names = [payload["task_id"], *refs, *payload["metrics"], *(m.get("label") for m in payload["metrics"].values())]
-    validate_numbers(encode(source), (item[k] for item in items for k in ("assessment", "next_check")), names)
+    for item in items:
+        key = item["metric"]
+        # Historical units stay local and never expand the model payload.
+        info = payload["metrics"][key]
+        if definitions and key in definitions:
+            info = {**info, "unit": definitions[key].get("unit")}
+        validate_review(key, info, [refs[ref] for ref in item["evidence_ids"]],
+                        (item["assessment"], item["next_check"]), [key, payload["task_id"], *item["evidence_ids"]])
     return {"items": items, "task_id": payload["task_id"]}
 
 
@@ -221,15 +225,15 @@ def approved(review):
             if item.get("review", {}).get("decision") in ("采纳", "修改后采纳")}
 
 
-def save(path, run_id, reply, payload):
-    result = {**validate(reply, payload), "source": "导入 Agent 结果"}
+def save(path, run_id, reply, payload, *, definitions=None):
+    result = {**validate(reply, payload, definitions=definitions), "source": "导入 Agent 结果"}
     with closing(connect(path)) as db, db:
         db.execute("INSERT OR REPLACE INTO agent_reviews VALUES (?, ?, 'done', ?, ?)",
                    (run_id, uuid4().hex, time(), encode(result)))
     return {"status": "done", **result}
 
 
-def start(path, payload, provider="cloud", cloud=None):
+def start(path, payload, provider="cloud", cloud=None, *, definitions=None):
     if provider == "cloud":
         settings = cloud_settings(cloud)
         label = "自定义云端模型"
@@ -252,10 +256,14 @@ def start(path, payload, provider="cloud", cloud=None):
         db.execute("INSERT OR REPLACE INTO agent_reviews VALUES (?, ?, 'running', ?, ?)",
                    (run_id, attempt, time(), encode({"source": label})))
 
+    calls = 0
+
     def request(instruction):
+        nonlocal calls
+        calls += 1
         reply = run_adapter(provider, settings, instruction, payload)
         try:
-            return validate(reply, payload)
+            return validate(reply, payload, definitions=definitions)
         except ValueError as error:
             raise InvalidReply(str(error)) from error
 
@@ -276,6 +284,7 @@ def start(path, payload, provider="cloud", cloud=None):
         except ValueError as error:
             result = {"error": str(error), "source": label}
             status = "failed"
+        result.update(calls=calls, retries=calls - 1)
         with closing(connect(path)) as db, db:
             db.execute("UPDATE agent_reviews SET status=?, updated=?, payload=? WHERE run_id=? AND attempt=?",
                        (status, time(), encode(result), run_id, attempt))
