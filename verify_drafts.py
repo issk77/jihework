@@ -1,5 +1,6 @@
 """Run the draft API against a disposable copy, including a restart."""
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from http.server import ThreadingHTTPServer
 import json
 from pathlib import Path
@@ -17,7 +18,6 @@ from openpyxl import Workbook
 def verify_rollback(run_id, key):
     """Exercise history with the original registry restored in a fresh process."""
     from io import BytesIO
-    from contextlib import closing
     from openpyxl import load_workbook
     import agent_review
     import audit
@@ -55,6 +55,68 @@ def verify_rollback(run_id, key):
             assert book["筛查结果"]["G8"].value == 2
             assert book["筛查结果"]["G8"].number_format == spec["excel_format"]
         assert key not in audit.METRICS
+
+
+def verify_migration(run_id, key):
+    import history_store
+    import server
+    import sqlite3
+
+    path = Path("legacy.sqlite3")
+    shutil.copyfile("history.sqlite3", path)
+    with closing(sqlite3.connect(path)) as db, db:
+        db.execute("PRAGMA user_version=0")
+        db.execute("DROP TABLE agent_decisions")
+        db.execute("INSERT OR REPLACE INTO human_verdicts VALUES(?,?,?,?,?,?)",
+                   (run_id, key, "2026-01", "待查", "保留备注", "2026-01-01"))
+        db.execute("INSERT OR REPLACE INTO business_sql VALUES(?,?,?)", (run_id, key, "SELECT 1"))
+        count = db.execute("SELECT count(*) FROM runs").fetchone()[0]
+    with patch.object(history_store, "backup", side_effect=PermissionError("备份不可写")):
+        try:
+            server.get_db(path)
+            raise AssertionError("upgrade without backup")
+        except ValueError as error:
+            assert "备份不可写" in str(error)
+    def fail(db):
+        history_store.initial_schema(db)
+        raise sqlite3.OperationalError("模拟迁移失败")
+    with patch.object(history_store, "MIGRATIONS", (fail,)):
+        try:
+            server.get_db(path)
+            raise AssertionError("migration not rolled back")
+        except ValueError as error:
+            assert "备份" in str(error) and "重启" in str(error)
+    with closing(sqlite3.connect(path)) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 0
+        assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='agent_decisions'").fetchone()
+    with closing(server.get_db(path)) as db:
+        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert db.execute("SELECT count(*) FROM runs").fetchone()[0] == count
+        db.execute("INSERT INTO runs SELECT NULL,created,name,mode,source_hash,rule_hash,engine,result FROM runs WHERE id=?", (run_id,))
+        db.commit()
+    backups = list(path.parent.glob("legacy.sqlite3.v0.*.sqlite3"))
+    assert len(backups) == 2
+    for copy in backups:
+        with closing(sqlite3.connect(copy)) as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 0
+            assert db.execute("SELECT count(*) FROM runs").fetchone()[0] == count
+    restored = Path("restored.sqlite3")
+    shutil.copyfile(backups[-1], restored)
+    config = Path("metrics.json").read_bytes()
+    with closing(server.get_db(restored)) as db:
+        assert db.execute("SELECT count(*) FROM runs").fetchone()[0] == count
+        assert db.execute("SELECT sql FROM business_sql WHERE run_id=? AND metric=?", (run_id, key)).fetchone()[0] == "SELECT 1"
+    assert server.get_history(restored, run_id)["metrics"][key]["rows"][0]["judgment"]["note"] == "保留备注"
+    assert Path("metrics.json").read_bytes() == config and key in json.loads(config)["metrics"]
+    preview = history_store.cleanup(path, 1)
+    assert not preview["backup"] and preview["count"] > 0
+    done = history_store.cleanup(path, 1, True)
+    assert done["count"] == preview["count"] and Path(done["backup"]).is_file()
+    result = server.get_history(path, run_id)
+    assert result["metrics"][key]["rows"][0]["judgment"]["note"] == "保留备注"
+    assert any(m["key"] == key and m["sql_hash"] for m in result["metric_snapshot"])
+    with closing(server.get_db(path)) as db:
+        assert db.execute("SELECT sql FROM business_sql WHERE run_id=? AND metric=?", (run_id, key)).fetchone()[0] == "SELECT 1"
 
 
 def exercise():
@@ -112,7 +174,7 @@ def exercise():
         try:
             assert "unfinished" not in call("config")["labels"]
             imported = call("import", {"path": workbook})
-            run = {"path": workbook, "version": imported["version"], "mode": "excel"}
+            run = {"path": workbook, "months": ["2026-01"], "confirmed_fields": imported["rules"], "version": imported["version"], "mode": "excel"}
             old = call("run", {**run, "rules": {"orders": imported["rules"]["orders"]}})
             reject("run", {**run, "rules": {"unfinished": {}}})
             with patch.object(model, "configured", return_value=True), patch.object(model, "ask") as ask:
@@ -178,6 +240,10 @@ def exercise():
                 grouped = both["metrics"][other["key"]]
                 assert grouped["rows"][0]["bucket"] == "食品" and grouped["rows"][0]["expected"] == 10, grouped
                 assert grouped["rows"][0]["status"] == "通过"
+                frozen = call("baselines/freeze", {"run_id": both["id"], "confirmed_by": "测试"})
+                with closing(server.get_db(http.history_path)) as db:
+                    recorded = server.baselines.snapshot(db, frozen["id"])
+                    assert server.baselines.definitions(recorded)[key]["sql_hash"] == audit.fingerprint(draft["sql"])
                 assert call(f"history/{old['id']}")["metrics"] == old["metrics"]
                 def current():
                     return next(m for m in call("metrics")["metrics"] if m["key"] == key)
@@ -200,7 +266,7 @@ def exercise():
                 edit = call("metrics/draft", {**identity, **payload, "description": "金额翻倍"})
                 assert any(item["id"] == edit["id"] for item in call("metrics")["drafts"])
                 count = len(call("history"))
-                preview = call("metrics/preview", {"id": edit["id"], "path": workbook, "version": imported["version"]})
+                preview = call("metrics/preview", {"months": ["2026-01"], "id": edit["id"], "path": workbook, "version": imported["version"]})
                 assert preview == {"sample": [["2026-01", 20]], "count": 1}
                 assert len(call("history")) == count and current()["sql"] == response["sql"]
                 stale = call("metrics/draft", {**identity, **payload, "description": "并行修订"})
@@ -240,6 +306,7 @@ def exercise():
         finally:
             http.shutdown()
             thread.join()
+    verify_migration(revised["id"], key)
     path.write_bytes(original)
     subprocess.run([sys.executable, "-B", "-c",
                     f"import verify_drafts; verify_drafts.verify_rollback({revised['id']}, '{key}')"], check=True)

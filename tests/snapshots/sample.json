@@ -1,0 +1,115 @@
+{
+  "ambiguous": {},
+  "layout": {
+    "03": {
+      "fields": {
+        "order_id": 2,
+        "下单时间": 4,
+        "优惠金额": 6,
+        "商品金额": 5,
+        "订单状态": 3,
+        "运费": 7
+      },
+      "header": 1,
+      "sheet": "订单主表"
+    },
+    "07": {
+      "fields": {
+        "月份": 1,
+        "有效订单数": 2
+      },
+      "header": 1,
+      "sheet": "月报"
+    }
+  },
+  "missing": {
+    "conversion": {
+      "06": [
+        "session_id",
+        "会话时间",
+        "会话结果"
+      ],
+      "07": [
+        "下单转化率"
+      ]
+    },
+    "gmv": {
+      "07": [
+        "GMV(元)"
+      ]
+    },
+    "orders": {},
+    "units": {
+      "04": [
+        "order_id",
+        "品类",
+        "数量"
+      ],
+      "08": [
+        "品类",
+        "销量(件)"
+      ]
+    }
+  },
+  "parse_risks": [],
+  "unrecognized": {
+    "02": {
+      "fields": {},
+      "header": null,
+      "missing": [
+        "product_id",
+        "品类"
+      ],
+      "sheet": null
+    },
+    "04": {
+      "fields": {
+        "order_id": 2
+      },
+      "header": 1,
+      "missing": [
+        "数量"
+      ],
+      "sheet": "订单主表"
+    },
+    "05": {
+      "fields": {
+        "order_id": 2
+      },
+      "header": 1,
+      "missing": [
+        "退款时间",
+        "退款金额"
+      ],
+      "sheet": "订单主表"
+    },
+    "06": {
+      "fields": {},
+      "header": null,
+      "missing": [
+        "session_id",
+        "会话时间",
+        "会话结果"
+      ],
+      "sheet": null
+    },
+    "08": {
+      "fields": {},
+      "header": null,
+      "missing": [
+        "品类",
+        "销量(件)"
+      ],
+      "sheet": null
+    },
+    "09": {
+      "fields": {},
+      "header": null,
+      "missing": [
+        "指标名称",
+        "计算规则"
+      ],
+      "sheet": null
+    }
+  }
+}

@@ -99,6 +99,7 @@ def verify_flexible_input(base, history):
         mapping = {"07": {"sheet": "额外报表", "header": 15, "fields": {"月份": 2, "有效订单数": 3}}}
         remapped = fetch(base, "/api/import", {"path": str(path), "mapping": mapping})
         run = fetch(base, "/api/run", {"path": str(path), "version": remapped["version"], "mapping": mapping,
+                                     "months": remapped["months"], "confirmed_fields": remapped["rules"],
                                      "rules": {"orders": remapped["rules"]["orders"]}, "mode": "excel"})
         result = run["metrics"]["orders"]["rows"][0]
         assert (result["reported"], result["expected"], result["cells"]) == (5, 2, ["额外报表!C16"])
@@ -352,6 +353,7 @@ def verify_cloud_workbook(base, path, history):
                   "document": "有效订单数：按订单号去重。核验页面配置。"}
         opened = fetch(base, "/api/import", params)
         result = fetch(base, "/api/run", {**params, "version": opened["version"], "mode": "excel",
+                                         "months": opened["months"], "confirmed_fields": defaults,
                                          "rules": {"orders": defaults["orders"]}})
         assert result["metrics"]["orders"]["sql_checks"]["model"]["rule"]["different"] == 0
         assert adapter.call_count == 2
@@ -408,7 +410,7 @@ def verify_drilldowns(base, payload, actual, changed):
 
 
 def verify_thresholds(path, history, original):
-    workbook = audit.load_input(path)
+    workbook = audit.select_period(audit.load_input(path), original["months"])
     with TemporaryDirectory(dir=history.parent) as folder:
         config = json.loads(audit.REGISTRY_FILE.read_text(encoding="utf-8-sig"))
         config["metrics"]["gmv"]["tolerance"]["absolute"] = 4399
@@ -487,6 +489,7 @@ def verify_verdicts(base, payload, actual, history):
 
 def verify_drift(path, history):
     workbook = audit.load_input(path)
+    workbook = audit.select_period(workbook, workbook["period"]["report"])
     rules = {"orders": audit.proposals(workbook)["orders"]}
     with TemporaryDirectory(dir=history.parent) as folder:
         db = Path(folder) / "drift.sqlite3"
@@ -535,8 +538,8 @@ def verify_definition_checks(base, path, history):
     assert competing["extracted"]["gmv"]["include_shipping"]["state"] == "文档冲突"
     assert competing["rules"]["gmv"]["include_shipping"] is None
     rule = {**gmv, "include_shipping": False}
-    sql = audit.compile_query("gmv", gmv, opened["months"]) + "\n-- local-only-query"
-    payload = {**source, "rules": {"gmv": rule}, "version": opened["version"], "mode": "excel"}
+    sql = audit.compile_query("gmv", gmv, opened["period"]["report"]) + "\n-- local-only-query"
+    payload = {**source, "months": opened["period"]["report"], "confirmed_fields": {"gmv": rule}, "rules": {"gmv": rule}, "version": opened["version"], "mode": "excel"}
     checked = fetch(base, "/api/run", {**payload, "report_sql": {"gmv": sql}})
     metric = checked["metrics"]["gmv"]
     assert any(i.get("field") == "include_shipping" for i in metric["document_issues"])
@@ -573,7 +576,7 @@ def verify_definition_checks(base, path, history):
     changed = fetch(base, "/api/run", {**payload, "rules": {"gmv": gmv}})
     assert any(c.get("field") == "include_shipping" for c in changed["rule_changes"])
     assert not changed["baseline"]
-    workbook = audit.load_input(path)
+    workbook = audit.select_period(audit.load_input(path), opened["period"]["report"])
     model_run = audit.run_audit(workbook, {"gmv": rule}, "excel", lambda *_: sql)
     assert model_run["metrics"]["gmv"]["sql_checks"]["model"]["rule"]["different"] == 6
     assert model_run["metrics"]["gmv"]["sql"] == metric["sql"]
@@ -796,7 +799,7 @@ def verify(path, history):
             assert len(imported["sheets"]) == 8
             assert [sheet["rows"] for sheet in imported["sheets"]] == [40, 1574, 1971, 106, 5500, 6, 11, 9]
             assert imported["rules"]["gmv"]["refund_cutoff"] == "month_end"
-            payload = {"path": path, "rules": imported["rules"], "version": imported["version"]}
+            payload = {"path": path, "months": imported["period"]["report"], "confirmed_fields": imported["rules"], "rules": imported["rules"], "version": imported["version"]}
             try:
                 fetch(base, "/api/run", {**payload, "version": "stale", "mode": "excel"})
             except HTTPError as error:

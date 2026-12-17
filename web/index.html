@@ -109,9 +109,14 @@
       <form id="import-form">
         <h2>添加数据与口径</h2>
         <p id="explore-import" class="check-list" hidden></p>
-        <label for="path">本机文件路径</label>
-        <input id="path" placeholder="D:\数据\报表.xlsx" spellcheck="false" required>
-        <p>支持 .xlsx、.xlsm、.xls、.xlsb、.xltx 和 .xltm。工作表名称和顺序不限，无需指定前缀。读入后可查看每张表的数据概览。</p>
+        <label id="file-drop">选择文件或拖放到这里
+          <input id="source-files" type="file" multiple accept=".xlsx,.xlsm,.xls,.xlsb,.xltx,.xltm,.csv,.tsv">
+        </label>
+        <p>选择或拖放的文件仅暂存于本机项目目录，服务正常退出时清除。大文件和复跑建议粘贴原路径。</p>
+        <label for="path">本机路径（每行一个）</label>
+        <textarea id="path" rows="2" placeholder="D:\数据\报表.xlsx" spellcheck="false"></textarea>
+        <p>支持 Excel、CSV 与 TSV。多文件和文本表先预览，读入后可按角色指定来源表和列。</p>
+        <div id="file-preview"></div>
         <details id="extra-document"><summary>补充指标文档（可选）</summary>
           <p>支持 UTF-8 的 Markdown 和纯文本。每项用“指标名：说明”或二级标题。同名条目替换工作簿中的定义。</p>
           <input id="doc-file" type="file" accept=".md,.txt" aria-label="选择指标文档">
@@ -120,14 +125,14 @@
         </details>
         <label id="model-option" class="check" hidden><input type="checkbox" id="model"><span>使用模型解析口径和生成 SQL（会发送口径文档、规则和字段结构）<br><span id="model-target"></span></span></label>
         <p class="form-error" id="import-error" role="alert"></p>
-        <div class="actions"><button type="button" id="cancel-import">取消</button><button class="primary" type="submit" id="import-submit">读入 Excel</button></div>
+        <div class="actions"><button type="button" id="cancel-import">取消</button><button class="primary" type="submit" id="import-submit">读入数据</button></div>
       </form>
     </dialog>
     <section class="panel empty" id="empty">
       <div class="resume">
         <div><span class="eyebrow" id="resume-label">开始稽核</span>
-          <h2 id="resume-name">导入第一份 Excel 工作簿</h2>
-          <p id="resume-note">将报表和底层明细放在同一工作簿。指标文档可以单独提供。</p>
+          <h2 id="resume-name">导入第一批数据</h2>
+          <p id="resume-note">可同时选择多份明细和业务报表。指标文档可以单独提供。</p>
         </div>
         <button id="resume-open" type="button">选择工作簿</button>
       </div>
@@ -158,12 +163,45 @@
     </details>
     <section class="panel" id="rules-section" hidden>
       <div class="section-title"><div><h2>确认口径</h2><p id="rules-note">核对原文，勾选本次运行的指标。</p></div></div>
+      <details id="status-panel"><summary>订单状态映射（可选）</summary>
+        <p>每行填写一组原值和规范值，用等号分隔。匹配时忽略大小写与全半角差异。未配置的状态保留原值。请在指标口径中填写规范值。</p>
+        <div id="raw-status"></div>
+        <textarea id="state-map" rows="3" maxlength="8000" placeholder="1=已支付&#10;2=已取消&#10;3=已退款"></textarea>
+      </details>
+      <div id="period-panel" class="baseline-options"></div>
+      <details id="timing"><summary>业务时点与时区（选填）</summary>
+        <p>按源数据所在时区记录，空白项显示未提供。此处不转换时间或改变退款规则。</p>
+        <div class="rule-fields">
+          <label>数据快照时点<input data-time="snapshot" type="datetime-local"></label>
+          <label>退款截止时点<input data-time="refund" type="datetime-local"></label>
+          <label>状态时点<input data-time="status" type="datetime-local"></label>
+          <label>时区<input data-time="timezone" maxlength="64" placeholder="例如 Asia/Shanghai"></label>
+        </div>
+      </details>
+      <label class="check"><input id="strict-evidence" type="checkbox">无依据即阻断，缺少关键字段依据的指标只记录未完成原因</label>
       <div id="rule-list" class="rule-list"></div>
       <details id="business-panel"><summary>核验业务报表 SQL（可选）</summary>
         <p>粘贴已适配下方表结构的只读 SQLite 查询，每个分组一行，返回 bucket、value 两列。月份用 YYYY-MM。原文仅存本机 SQLite，请勿粘贴密钥。报告保留指纹及最多 20 组差异样例。</p>
         <details><summary>可查询的表和字段</summary><pre id="sql-schema"></pre></details>
         <div id="business-inputs"></div>
       </details>
+      <div class="baseline-options" id="baseline-options">
+        <div class="actions">
+          <label>对比基线<select id="baseline-type">
+            <option value="history">自动历史</option><option value="recompute">本次重算</option>
+            <option value="snapshot">已冻结快照</option><option value="external">自选 Excel 文件</option>
+            <option value="business">业务 SQL 结果</option>
+          </select></label>
+          <button type="button" id="baseline-export">导出重算基线 Excel</button>
+          <button type="button" id="baseline-preview">预览所选基线</button>
+        </div>
+        <p>重算基线由本工作台按已确认口径生成，非独立第三方结果。导出后自动填入文件路径。</p>
+        <label id="snapshot-field" hidden>已冻结快照<select id="snapshot-id"></select></label>
+        <label id="baseline-fields" hidden>基线 Excel 的本机路径
+          <input id="baseline-path" placeholder="D:\数据\基线.xlsx" spellcheck="false">
+        </label>
+        <div id="baseline-summary" role="status"></div>
+      </div>
       <div class="run-bar">
         <label>每组下钻条数<input id="top-n" type="number" min="1" max="50" value="20" required></label>
         <label>当前报表
@@ -175,17 +213,31 @@
         </label>
         <button type="button" id="run" class="primary">运行校验</button>
       </div>
-      <div class="baseline-options" id="baseline-options">
-        <label class="check"><input type="checkbox" id="custom-baseline">使用自选 Excel 基线</label>
-        <div id="baseline-fields" hidden>
-          <label for="baseline-path">基线 Excel 的本机路径</label>
-          <input id="baseline-path" placeholder="D:\数据\基线.xlsx" spellcheck="false" aria-describedby="baseline-hint">
-          <p id="baseline-hint">用该文件的报表值作为历史对照。底层明细和指标口径继续使用当前工作簿。</p>
-        </div>
-      </div>
       <p class="form-error" id="run-error" role="alert"></p>
     </section>
     <section class="panel" id="results" hidden aria-live="polite"></section>
+    <dialog id="freeze-dialog" aria-labelledby="freeze-title">
+      <form id="freeze-form">
+        <h2 id="freeze-title">冻结为基线快照</h2>
+        <p id="freeze-details"></p>
+        <label>确认人<input id="freeze-by" required maxlength="80"></label>
+        <label>备注（选填）<textarea id="freeze-note" maxlength="500"></textarea></label>
+        <p class="form-error" id="freeze-error" role="alert"></p>
+        <div class="actions"><button type="button" id="freeze-cancel">取消</button><button class="primary">确认冻结</button></div>
+      </form>
+    </dialog>
+    <dialog id="issue-dialog" aria-labelledby="issue-title">
+      <h2 id="issue-title">核对行级问题</h2>
+      <p>默认保留全部行，阻断项会影响对应指标。可按条件或单行选择隔离，所选整行将从本次所有指标中排除。原文件保持不变。</p>
+      <div id="issue-options"></div>
+      <div id="issue-table"></div>
+      <form method="dialog" class="actions">
+        <button value="stop">中止</button>
+        <button value="map">修正映射</button>
+        <button value="keep">不隔离，查看结果</button>
+        <button class="primary" id="isolate" value="isolate" disabled>隔离所选行并继续</button>
+      </form>
+    </dialog>
     <dialog id="verdict-dialog" aria-labelledby="verdict-title">
       <form id="verdict-form">
         <h2 id="verdict-title">人工判定</h2>
@@ -203,6 +255,11 @@
     <section class="panel" id="history">
       <details id="history-details" open>
         <summary><strong>运行历史</strong> <span id="history-count"></span></summary>
+        <details><summary>历史保留与清理</summary>
+          <p>默认永久保留。手动清理前会备份，保留有人工标注、复验关联、业务 SQL、Agent 复核或冻结快照的运行。清理可能影响自动历史基线，旧报告中的历史编号可能无法打开。</p>
+          <label>保留最近运行数 <input type="number" id="keep-history" min="1" max="100000" value="100"></label>
+          <button type="button" id="cleanup-history">预览清理</button><p role="status" id="cleanup-note"></p>
+        </details>
         <div class="history-tools"><button type="button" id="history-expand">放大查看</button></div>
         <div id="history-compact"><div id="history-list"><p>暂无记录。</p></div></div>
       </details>

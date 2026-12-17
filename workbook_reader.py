@@ -1,6 +1,8 @@
 """Read common Excel containers without an application or an import template."""
 
-from contextlib import closing, contextmanager
+import csv
+from contextlib import closing, contextmanager, ExitStack
+from datetime import date, datetime
 from itertools import islice
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
@@ -18,6 +20,8 @@ def excel_path(raw_path):
     if not path.is_file():
         raise ValueError("请输入本机上可读取的 Excel 文件路径。")
     if path.suffix.lower() not in XML_FORMATS | BINARY_FORMATS:
+        if path.suffix.lower() == ".csv":
+            raise ValueError(f"文件「{path.name}」为 CSV，当前仅支持 Excel，未读取任何行。")
         raise ValueError("支持 .xlsx、.xlsm、.xls、.xlsb、.xltx 和 .xltm。")
     return path
 
@@ -49,6 +53,14 @@ def plain_workbook(path):
 
 class ReaderFallback(Exception):
     """A native value cannot be mapped losslessly. Re-read using openpyxl."""
+
+
+def styled_value(value):
+    if isinstance(value, date):
+        if value.year <= 1900:
+            raise ReaderFallback
+        return value if isinstance(value, datetime) else datetime.combine(value, datetime.min.time())
+    return xml_value(value)
 
 
 def xml_value(value):
@@ -95,12 +107,12 @@ class BinarySheet:
         for data in islice(self.sheet.iter_rows(), min_row - 1, max_row):
             row = (padding + tuple(data))[:max_col]
             if self.xml:
-                row = tuple(map(xml_value, row))
+                row = tuple(map(styled_value, row))
                 if max_col is None:
                     end = len(row)
                     while end and row[end - 1] is None:
                         end -= 1
-                    row = row[:end]
+                    row = row[:end] if end else []
             yield row
 
 
@@ -137,3 +149,153 @@ def open_workbook(path, *, data_only=True):
             yield BinaryWorkbook(book)
     except CalamineError as error:
         raise ValueError("Excel 文件无法读取。请确认文件完整、可打开，并已解除打开密码。") from error
+
+
+# The existing Excel-only entry points (external baselines and whole-book
+# exploration) deliberately remain separate from confirmed local datasets.
+
+TEXT_FORMATS = {".csv", ".tsv"}
+
+
+def source_paths(raw):
+    paths = []
+    for line in raw.splitlines():
+        if not line.strip():
+            continue
+        path = Path(line.strip().strip('"')).expanduser().resolve()
+        if path.suffix.lower() not in TEXT_FORMATS:
+            excel_path(str(path))
+        elif not path.is_file():
+            raise ValueError(f"无法读取文件「{path.name}」。")
+        paths.append(path)
+    if not paths or len(paths) > 32 or len(set(paths)) != len(paths):
+        raise ValueError("请提供 1 至 32 个不同的文件，每行一个路径。")
+    return paths
+
+
+def text_encoding(path):
+    with path.open("rb") as stream:
+        bom = stream.read(3) == b"\xef\xbb\xbf"
+    for encoding in (["utf-8-sig"] if bom else ["utf-8", "gb18030"]):
+        try:
+            with path.open("r", encoding=encoding) as stream:
+                while chunk := stream.read(262144):
+                    if "\0" in chunk:
+                        raise ValueError(f"「{path.name}」包含空字符，请另存为 UTF-8 文本。")
+            return encoding
+        except UnicodeDecodeError:
+            continue
+    raise ValueError(f"「{path.name}」编码无法识别，请另存为 UTF-8 或 GB18030。")
+
+
+class TextSheet:
+    def __init__(self, path):
+        self.path = path
+        self.title = path.name
+        self.encoding = text_encoding(path)
+
+    def reset_dimensions(self):
+        pass
+
+    def iter_rows(self, min_row=1, max_row=None, max_col=None, values_only=True):
+        delimiter = "\t" if self.path.suffix.lower() == ".tsv" else ","
+        with self.path.open(encoding=self.encoding, newline="") as stream:
+            rows = csv.reader(stream, delimiter=delimiter, strict=True)
+            try:
+                for row in islice(rows, min_row - 1, max_row):
+                    yield tuple(v if v != "" else None for v in row[:max_col])
+            except csv.Error as error:
+                raise ValueError(f"「{self.title}」第 {rows.line_num} 行分隔或引号有误。") from error
+
+
+def safe_sheet(archive, name):
+    # Formula caches, Excel errors, ISO dates and unusual XML stay with openpyxl.
+    with archive.open(name) as stream:
+        tail = b""
+        while chunk := stream.read(1 << 20):
+            block = tail + chunk
+            if any(mark in block for mark in (b'<f', b't="e"', b"t='e'", b't="d"', b"t='d'",
+                                               b'\0', b' =', b'= ', b'\t', b'\r', b'\n', b'_x00')):
+                return False
+            tail = block[-16:]
+    return True
+
+
+class MixedSheet:
+    """Retry the whole sheet before emitting a single row on conversion failure."""
+    def __init__(self, slow, fast):
+        self.slow, self.fast, self.title = slow, fast, slow.title
+
+    def reset_dimensions(self):
+        self.slow.reset_dimensions()
+
+    def iter_rows(self, min_row=1, max_row=None, max_col=None, values_only=True):
+        from python_calamine import CalamineError
+        if self.fast is not None:
+            try:
+                rows = list(self.fast.iter_rows(min_row, max_row, max_col))
+            except (ReaderFallback, CalamineError, OverflowError, ValueError, KeyError):
+                self.fast = None
+            else:
+                yield from rows
+                return
+        yield from self.slow.iter_rows(min_row=min_row, max_row=max_row, max_col=max_col, values_only=True)
+
+
+class NamedSheet:
+    def __init__(self, title, sheet):
+        self.title, self.sheet = title, sheet
+        self.iter_rows, self.reset_dimensions = sheet.iter_rows, sheet.reset_dimensions
+
+
+class SourceBook:
+    def __init__(self):
+        self.sheets = {}
+
+    def __iter__(self):
+        return iter(self.sheets.values())
+
+    def __getitem__(self, name):
+        return self.sheets[name]
+
+    @property
+    def sheetnames(self):
+        return list(self.sheets)
+
+
+@contextmanager
+def open_sources(paths, *, accelerate=True):
+    result = SourceBook()
+    with ExitStack() as stack:
+        for path in paths:
+            if path.suffix.lower() in TEXT_FORMATS:
+                sheets = [TextSheet(path)]
+            else:
+                sheets = list(stack.enter_context(open_workbook(path)))
+                if accelerate and path.suffix.lower() in XML_FORMATS and path.stat().st_size >= FAST_BYTES:
+                    try:
+                        fast = stack.enter_context(fast_workbook(path))
+                    except ReaderFallback:
+                        fast = None
+                    if fast:
+                        with ZipFile(path) as archive:
+                            sheets = [MixedSheet(s, fast[s.title]) if s.title in fast.sheetnames
+                                      and safe_sheet(archive, s._worksheet_path) else s for s in sheets]
+            for sheet in sheets:
+                title = sheet.title
+                if len(paths) > 1 and not isinstance(sheet, TextSheet):
+                    title = path.name + " / " + title
+                if title in result.sheets:
+                    raise ValueError(f"工作表「{title}」重名，请区分文件名。")
+                result.sheets[title] = sheet if title == sheet.title else NamedSheet(title, sheet)
+        yield result
+
+
+def reader_name(sheet):
+    if isinstance(sheet, NamedSheet):
+        sheet = sheet.sheet
+    if isinstance(sheet, TextSheet):
+        return sheet.encoding
+    if isinstance(sheet, MixedSheet):
+        return "Calamine" if sheet.fast else "openpyxl（回退）"
+    return "Calamine" if isinstance(sheet, BinarySheet) else "openpyxl"

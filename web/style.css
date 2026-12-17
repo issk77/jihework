@@ -559,3 +559,37 @@ input::placeholder, textarea::placeholder { color:var(--text-3); }
 @media print {
   #agent-controls, #agent-advanced, #agent-destination, .explore-more { display:none; }
 }
+
+#issue-dialog { width:min(1100px,94vw); max-height:90vh; overflow:auto; }
+#issue-dialog :is(p, .check, .actions) { margin-block:12px; }
+#issue-dialog .table-scroll { max-height:40vh; }
+#issue-dialog .actions { flex-wrap:wrap; }
+.isolation-notice, .evidence-notice { padding:12px; margin-block:12px; border:2px solid currentColor; font-weight:bold; }
+
+#period-panel, #timing, #strict-evidence, .field-check, #freeze-form label { margin-block:12px; }
+.month-list, #baseline-options .actions { display:flex; align-items:end; justify-content:flex-start; flex-wrap:wrap; gap:12px; margin-block:10px; }
+#period-panel p, #baseline-options p, .recognition { margin:6px 0; overflow-wrap:anywhere; }
+.field-check { color:var(--text-2); font-size:var(--fs-14); }
+#baseline-summary, #snapshot-field { margin-top:10px; }
+#baseline-type { min-width:185px; }
+#snapshot-id { max-width:100%; }
+#rules-section [hidden] { display:none; }
+
+.quality { overflow-wrap:anywhere; }
+.quality details, .quality p, .quality label { margin-block:10px; }
+.quality .paid-counts { background:var(--surface-inset); padding:12px; border-radius:var(--radius-sm); }
+.quality textarea { display:block; width:100%; }
+.quality .month-list { align-items:center; }
+#keep-history { width:8rem; }
+
+#audit-conclusion > p, #audit-conclusion > .table-scroll { margin-top:10px; }
+#audit-conclusion a { white-space:nowrap; text-decoration:underline; }
+
+#file-drop { display:grid; gap:8px; border:1px dashed #6d938c; padding:14px; border-radius:8px; cursor:pointer; }
+#file-drop.dragging { background:#e6f5ef; }
+#file-preview { max-height:36vh; overflow:auto; }
+#file-preview .table-scroll { max-height:210px; }
+#status-panel textarea, #path { width:100%; }
+#status-panel { margin: 10px 0; }
+#raw-status { overflow-wrap:anywhere; margin-bottom:8px; }
+#period-panel p { overflow-wrap:anywhere; }

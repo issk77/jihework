@@ -8,6 +8,8 @@ UNITS = {"gmv": "元", "orders": "单", "units": "件", "conversion": "%"}
 
 
 def metric_unit(key, spec):
+    if spec.get("unit"):
+        return spec["unit"]
     if key in UNITS:
         return UNITS[key]
     # Use only explicit unit annotations, never guess from the identifier.
@@ -23,7 +25,7 @@ NUMBER = re.compile(
 )
 NORMALIZE = str.maketrans({"−": "-", "－": "-", ",": None, "%": None, "％": None, " ": None, "\t": None})
 DATE = re.compile(r"(?<!\d)\d{4}[-/年]\d{1,2}(?:[-/月]\d{1,2}日?|月)?(?!\d)")
-UNIT = re.compile(r"\s*(个百分点|百分点|亿元|万元|万件|万单|笔订单|个订单|个分组|个组|分组|元|单|件|组|行|条|笔|批|%|％)")
+UNIT = re.compile(r"\s*(GBP|USD|EUR|CNY|HKD|JPY|个百分点|百分点|亿元|万元|万件|万单|笔订单|个订单|个分组|个组|分组|元|单|件|组|行|条|笔|批|%|％)")
 FIELDS = {"报表": "reported", "重算": "expected", "差额": "difference", "偏差": "difference",
           "差值": "difference", "偏高": "difference", "偏低": "difference", "相差": "difference"}
 

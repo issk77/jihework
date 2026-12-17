@@ -10,3 +10,4 @@ reports/
 ~$*.xls*
 metrics.json.lock*
 .metrics-*
+samples/*.xlsx

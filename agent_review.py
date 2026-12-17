@@ -5,7 +5,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import json
 import re
-import sqlite3
+from history_store import connect
 from threading import Thread
 from time import time
 from uuid import uuid4
@@ -82,7 +82,7 @@ def task(run):
                       reverse=True)
         eligible[key] = {r["bucket"] for r in examples}
         payload["metrics"][key] = {
-            "label": metric["label"], "anomalies": len(examples) + hints, "hint_count": hints,
+            "label": metric["label"], "unit": metric.get("unit", ""), "anomalies": len(examples) + hints, "hint_count": hints,
             "eligible_count": len(examples), "example_deltas": examples[:20], "verdict_counts": verdicts,
         }
         payload["evidence"].extend(checks)
@@ -139,28 +139,13 @@ def validate(reply, payload, *, definitions=None):
         raise ValueError("Agent 没有返回可整合的原因。")
     for item in items:
         key = item["metric"]
-        # Historical units stay local and never expand the model payload.
+        # Prefer the frozen unit when validating older payloads.
         info = payload["metrics"][key]
         if definitions and key in definitions:
             info = {**info, "unit": definitions[key].get("unit")}
         validate_review(key, info, [refs[ref] for ref in item["evidence_ids"]],
                         (item["assessment"], item["next_check"]), [key, payload["task_id"], *item["evidence_ids"]])
     return {"items": items, "task_id": payload["task_id"]}
-
-
-def connect(path):
-    db = sqlite3.connect(path)
-    db.row_factory = sqlite3.Row
-    db.execute("""CREATE TABLE IF NOT EXISTS agent_reviews (
-        run_id INTEGER PRIMARY KEY, attempt TEXT NOT NULL, status TEXT NOT NULL,
-        updated REAL NOT NULL, payload TEXT NOT NULL
-    )""")
-    db.execute("""CREATE TABLE IF NOT EXISTS agent_decisions (
-        run_id INTEGER NOT NULL, task_id TEXT NOT NULL, metric TEXT NOT NULL,
-        decision TEXT NOT NULL, original_assessment TEXT NOT NULL, final_assessment TEXT NOT NULL,
-        note TEXT NOT NULL, created TEXT NOT NULL, PRIMARY KEY (run_id, metric)
-    )""")
-    return db
 
 
 def lookup(path, run_id):

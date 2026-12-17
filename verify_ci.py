@@ -1,7 +1,11 @@
 """Self-contained regression suite. No local workbooks, API keys or network services."""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from io import BytesIO
+import difflib
+import json
 import os
+from urllib.error import HTTPError
 from pathlib import Path
 import sqlite3
 from tempfile import TemporaryDirectory
@@ -9,11 +13,12 @@ from threading import Thread
 from unittest.mock import patch
 from zipfile import ZipFile, ZIP_STORED
 
-from openpyxl import Workbook
+from openpyxl import Workbook, load_workbook
 
 import audit
 import server
 import verify
+import verify_formats
 import workbook_reader
 
 
@@ -34,6 +39,484 @@ def fixture(folder):
         for name in src.namelist():
             dest.writestr(name, src.read(name))
     return path
+
+
+SNAPSHOTS = Path(__file__).parent / "tests" / "snapshots"
+
+
+def snapshot_json(data):
+    return json.dumps(data, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+
+
+def check_snapshot(name, data):
+    # Read only. A reviewer must approve any change to the checked-in baseline.
+    expected = (SNAPSHOTS / (name + ".json")).read_text(encoding="utf8")
+    actual = snapshot_json(data)
+    if actual != expected:
+        diff = difflib.unified_diff(expected.splitlines(True), actual.splitlines(True), name, "当前识别")
+        raise AssertionError("识别快照变化，需人工确认。\n" + "".join(diff))
+
+
+def ambiguous_fixture(folder):
+    path = folder / "ambiguous.xlsx"
+    with closing(Workbook()) as book:
+        book.active.title = "华东"
+        for sheet in (book.active, book.create_sheet("华北")):
+            sheet.append(["交易清单"])
+            sheet.append(["订单编号", "交易状态", "下单日期", "商品总额"])
+            sheet.append(["A", "已支付", "错误日期", "无金额"])
+        report = book.create_sheet("财务")
+        report.append(["年月", "有效单量"])
+        report.append(["未知月份", 1])
+        book.save(path)
+    return path
+
+
+def verify_preflight(base, http, path):
+    other = ambiguous_fixture(path.parent)
+    result = verify.fetch(base, "/api/preflight", {"path": str(other)})
+    assert not http.history_path.exists() and not hasattr(http, "workbook_cache")
+    check_snapshot("ambiguous", result)
+    choices = result["ambiguous"]["03"]["candidates"]
+    assert [row["sheet"] for row in choices] == ["华东", "华北"]
+    assert "03" not in result["layout"] and result["parse_risks"][0]["raw"] == "未知月份"
+    for payload in ({"path": str(path)}, {"path": str(other), "mapping": {"03": choices[0]}}):
+        result = verify.fetch(base, "/api/preflight", payload)
+        if "mapping" in payload:
+            assert {risk["cell"] for risk in result["parse_risks"]} == {"C3", "D3", "A2"}
+            assert http.workbook_cache.workbook["name"] == path.name
+        else:
+            check_snapshot("sample", result)
+        assert result["layout"] == verify.fetch(base, "/api/import", payload)["layout"]
+    with patch.dict(audit.layout.ALIASES, {"订单状态": ()}):
+        try:
+            check_snapshot("ambiguous", audit.preflight(str(other)))
+        except AssertionError as exc:
+            assert "交易状态" in str(exc) or "订单状态" in str(exc)
+        else:
+            raise AssertionError("别名丢失未被快照捕获")
+
+
+def verify_isolation(base, folder):
+    path = folder / "issues.xlsx"
+    with closing(Workbook()) as book:
+        sheet = book.active
+        sheet.title = "流水"
+        sheet.append(["订单编号", "交易状态", "下单日期", "商品总额", "运费"])
+        sheet.append(["A", "已支付", "2026-01-02", 100, "待定"])
+        sheet.append([])
+        sheet.append(["B", "已支付", "2026-01-02", "=坏金额", 0])
+        sheet["D4"].data_type = "s"
+        sheet.append(["C", None, "2026-01-02", 10, 1])
+        sheet.append(["D", "未知码", "2026-01-02", 10, 1])
+        report = book.create_sheet("月报")
+        report.append(["月份", "GMV"])
+        report.append(["2026-01", 100])
+        report.append(["错误月份", 101])
+        book.save(path)
+    opened = verify.fetch(base, "/api/import", {"path": str(path)})
+    payload = {"path": str(path), "mode": "excel", "version": opened["version"],
+               "months": opened["months"], "confirmed_fields": {"gmv": verify_formats.RULE},
+               "rules": {"gmv": verify_formats.RULE}}
+    issues = verify.fetch(base, "/api/issues", payload)["issues"]
+    assert {(i["cell"], i["severity"]) for i in issues} == {
+        ("E2", "警告"), ("D4", "阻断"), ("B5", "阻断"), ("B6", "警告"), ("A3", "阻断")}
+    original = verify.fetch(base, "/api/run", payload)
+    assert "D4" in original["metrics"]["gmv"]["blocked"] and original["isolation"]["count"] == 0
+    selected = [i["condition"] + (" · A3" if i["cell"] == "A3" else "") for i in issues if i["severity"] == "阻断"]
+    run = verify.fetch(base, "/api/run", {**payload, "isolate": selected})
+    assert run["metrics"]["gmv"]["rows"][0]["status"] == "通过"
+    assert run["isolation"]["count"] == 3 and set(run["isolation"]["fields"]) == {"商品金额", "订单状态", "月份"}
+    assert sum(i["isolated"] for i in run["issues"]) == 3
+    saved = verify.fetch(base, f'/api/history/{run["id"]}')
+    assert saved["issues"] == run["issues"]
+    assert "已隔离 3 行" in server.report_md.render(saved)
+    data = server.excel_export.build_export(saved, [["gmv", "2026-01"]])
+    with closing(load_workbook(BytesIO(data))) as export:
+        assert "已隔离 3 行" in export.active["B4"].value
+        value = export["行级问题"]["F8"]
+        assert value.value == "=坏金额" and value.data_type == "s"
+    reference = folder / "reference.xlsx"
+    with closing(Workbook()) as book:
+        book.active.title = "月报"
+        book.active.append(["月份", "GMV"])
+        book.active.append(["2026-01", 100])
+        book.save(reference)
+    custom = verify.fetch(base, "/api/run", {**payload, "isolate": selected, "baseline_path": str(reference)})
+    baseline = verify.fetch(base, f'/api/history/{custom["baseline"]}')
+    assert baseline["isolation"]["count"] == 2
+    assert baseline["metrics"]["gmv"]["rows"][0]["status"] == "通过"
+    assert verify.fetch(base, "/api/run", payload)["metrics"]["gmv"]["blocked"] == original["metrics"]["gmv"]["blocked"]
+
+
+def scope_fixture(path, other_state="已取消", unit="GBP"):
+    with closing(Workbook()) as book:
+        orders = book.active
+        orders.title = "交易"
+        orders.append(["订单编号", "交易状态", "下单日期", "商品总额"])
+        orders.append(["A", "已支付", "20260112", "£100"])
+        orders.append(["B", other_state, "2026-01-13", -15])
+        orders.append(["C", "已支付", "2026-02-13", 40])
+        items = book.create_sheet("明细")
+        items.append(["订单编号", "品类", "数量"])
+        items.append(["A", "食品", 8])
+        items.append(["B", "食品", -1])
+        items.append(["C", "食品", 3])
+        report = book.create_sheet("月报")
+        report.append(["月份", f"GMV({unit})", "有效订单数"])
+        report.append(["2026-01", 85, 2])
+        categories = book.create_sheet("品类报表")
+        categories.append(["品类", "销量（件）"])
+        categories.append(["食品", 7])
+        book.save(path)
+
+
+def verify_scope(base, folder):
+    def call(route, payload=None):
+        return verify.fetch(base, "/api/" + route, payload)
+
+    def submit(**override):
+        return call("run", {**payload, **override})
+
+    def reject(message, **override):
+        try:
+            submit(**override)
+        except HTTPError as exc:
+            assert exc.code == 400 and message in json.load(exc)["error"]
+        else:
+            raise AssertionError("未确认仍可运行")
+
+    path = folder / "scope.xlsx"
+    other = folder / "renamed.xlsx"
+    scope_fixture(path)
+    opened = call("import", {"path": str(path)})
+    assert opened["recognition"]["07"]["status"] == "已识别"
+    assert opened["units"]["07"]["GMV(元)"] == "GBP"
+    assert opened["period"]["detail_only"] == ["2026-02"]
+    assert opened["period"]["report"] == ["2026-01"]
+    rules = {k: opened["rules"][k] for k in ("gmv", "orders", "units")}
+    rules["gmv"]["refund_cutoff"] = "none"
+    payload = {"path": str(path), "version": opened["version"], "rules": rules, "mode": "excel",
+               "timing": {"timezone": "UTC+08:00", "status": "2026-02-28T20:00"}}
+    reject("稽核期间")
+    payload["months"] = opened["months"]
+    reject("逐项确认")
+    strict = submit(strict_evidence=True)
+    assert all("无依据即阻断" in strict["metrics"][k]["blocked"] for k in rules)
+    assert strict["gaps"] and strict["strict_evidence"]
+    payload["confirmed_fields"] = rules
+    full = submit()
+    assert full["metrics"]["orders"]["rows"][1]["status"] == "报表缺行"
+    payload["months"] = ["2026-01"]
+    jan = submit()
+    assert jan["period"]["excluded"] == ["2026-02"]
+    assert "跨期" in jan["group_baselines"]["units"]["食品"]["reason"]
+    assert not any(d["metric"] == "units" for d in jan["drift"])
+    assert audit.run_definitions(jan)["gmv"]["unit"] == "GBP"
+    assert "无文档依据" in server.report_md.render(jan) and "UTC+08:00" in server.report_md.render(jan)
+    for key, change in (("orders", "1"), ("gmv", "15.00"), ("units", "1")):
+        trial = next(t for t in jan["metrics"][key]["trials"] if "已确认状态+已取消" in t["title"])
+        assert trial["state"] == "可复现" and trial["reductions"][trial["matched"][0]] == change
+        assert len(jan["metrics"][key]["trials"]) <= audit.MAX_TRIALS
+    assert jan["rules"] == rules
+    with patch("model.sql_generator", side_effect=AssertionError("导出不应调用模型")):
+        out = call("baselines/export", {**payload, "model": True})
+    with closing(load_workbook(out["path"])) as book:
+        assert book["07_月度基线"]["B1"].value == "GMV(GBP)"
+        assert book["07_月度基线"]["B2"].value == 100
+        assert book["08_品类基线"]["B2"].value == 8
+        assert "本工作台重算" in book["基线说明"]["B1"].value
+    paired = submit(baseline_path=out["path"], baseline_type="external")
+    ref = call("history/" + str(paired["baseline"]))
+    assert "本工作台重算" in paired["group_baselines"]["gmv"]["2026-01"]["source"]
+    with closing(load_workbook(BytesIO(server.excel_export.build_export(paired, [["gmv", "2026-01"]])))) as book:
+        assert book["筛查结果"]["O8"].value == "GBP"
+        assert "本工作台重算" in book["筛查结果"]["P8"].value
+        assert "排除明细月份 2026-02" in book["筛查结果"]["B5"].value
+        summary = list(book["运行说明"].values)
+        assert any("缺少文档依据" in row for row in summary) and any("UTC+08:00" in row for row in summary)
+    assert "本工作台重算" in server.report_md.render(paired)
+    for key in rules:
+        row = ref["metrics"][key]["rows"][0]
+        assert row["status"] == "通过" and row["expected"] == jan["metrics"][key]["rows"][0]["expected"]
+    one = call("baselines/export", {**payload, "rules": {"orders": rules["orders"]}})
+    with closing(load_workbook(one["path"])) as book:
+        assert "08_品类基线" not in book.sheetnames and book["07_月度基线"].max_column == 2
+    local = submit(baseline_type="recompute")
+    assert local["group_baselines"]["orders"]["2026-01"]["reported"] == 1
+    sql = {"orders": "SELECT '2026-01' AS bucket, 2 AS value"}
+    business = submit(baseline_type="business", report_sql=sql)
+    assert business["group_baselines"]["orders"]["2026-01"]["reported"] == 2
+    assert business["group_baselines"]["units"]["食品"]["reason"]
+    absent = submit(baseline_type="business", report_sql={"units": "SELECT '其他' AS bucket, 0 AS value"})
+    assert absent["group_baselines"]["units"]["食品"]["reason"] == "无基线"
+    assert not any(d["metric"] == "units" and d["bucket"] == "食品" for d in absent["drift"])
+    snap = call("baselines/freeze", {"run_id": jan["id"], "confirmed_by": "复核员", "note": "一月"})
+    assert call("baselines")[0]["id"] == snap["id"]
+    scope_fixture(other, "撤销交易")
+    second = call("import", {"path": str(other)})
+    payload.update(path=str(other), version=second["version"], baseline_type="snapshot", snapshot_id=snap["id"])
+    preview = call("baselines/preview", payload)
+    assert preview["metrics"]["gmv"]["coverage"] == 1 and preview["frozen"]["confirmed_by"] == "复核员"
+    same = submit()
+    assert same["baseline"] == jan["id"] and not same["drift"]
+    assert any("撤销交易" in t["title"] for t in same["metrics"]["orders"]["trials"])
+    later = submit(months=["2026-02"])
+    assert not later["drift"] and "跨期/不可比" in later["group_baselines"]["units"]["食品"]["reason"]
+    assert "2026-02" in later["baseline_info"]["metrics"]["orders"]["reason"]
+    revised = submit(rules={**rules, "orders": {**rules["orders"], "deduplicate": False}})
+    assert "口径变更" in revised["group_baselines"]["orders"]["2026-01"]["reason"]
+    assert not revised["drift"]
+    with closing(server.get_db(folder / "test.sqlite3")) as db, db:
+        old = db.execute("""INSERT INTO runs(created,name,mode,source_hash,rule_hash,engine,result)
+            SELECT created,name,mode,source_hash,rule_hash,engine,
+            json_remove(result,'$.group_baselines','$.reports_hash','$.metric_snapshot')
+            FROM runs WHERE id=?""", (jan["id"],)).lastrowid
+    legacy = call("history/" + str(old))
+    reason = legacy["group_baselines"]["gmv"]["2026-01"]["reason"]
+    assert "不可验证" in reason and "报表指纹" in reason and "口径版本" in reason
+    assert "不可验证" in server.report_md.render(legacy)
+    with closing(server.get_db(folder / "test.sqlite3")) as db:
+        assert "group_baselines" not in json.loads(db.execute("SELECT result FROM runs WHERE id=?", (old,)).fetchone()[0])
+    with closing(load_workbook(other)) as book:
+        book["月报"]["D1"] = "GMV（元）"
+        book.save(other)
+    conflict = call("import", {"path": str(other)})
+    assert "GMV(元)" not in conflict["layout"]["07"]["fields"]
+    fields = conflict["recognition"]["07"]["conflicts"][0]["fields"]
+    assert [c["unit"] for c in fields["GMV(元)"]["columns"]] == ["GBP", "元"]
+    ties = call("import", {"path": str(folder / "ambiguous.xlsx")})["recognition"]
+    assert ties["03"]["status"] == "歧义" and len(ties["03"]["candidates"]) == 2
+    assert ties["04"]["status"] == "未识别" and "数量" in ties["04"]["missing"]
+
+
+def retail_fixture(path):
+    with closing(Workbook()) as book:
+        orders = book.active
+        orders.title = "订单主表"
+        orders.append(["订单编号", "交易状态", "下单日期", "商品总额(元)", "国家", "币种", "客户ID"])
+        orders.append(["A", "已支付", "2026-01-01", 125, "中国", "CNY", "甲"])
+        orders.append(["B", "未知渠道", "2026-03-01", 0, "美国", "USD", "乙"])
+        items = book.create_sheet("订单明细")
+        items.append(["订单编号", "商品编号", "数量", "品类", "行金额(元)", "单价", "country", "currency", "customer_id"])
+        items.append(["A", "111", 5, "食品", 100, 20, "中国", "CNY", "甲"])
+        items.append(["A", "POST", 2, "食品", 20, 10, "美国", "USD", "乙"])
+        items.append(["A", "M", -1, "食品", -5, 0])
+        items.append(["A", "DOT", 1, "食品", 10, None])
+        for _ in range(2):
+            items.append(["X", "SKU-A", 1, "孤儿", 1, 1])
+        refunds = book.create_sheet("退款记录")
+        refunds.append(["订单号", "退款时间", "退款金额"])
+        refunds.append(["Y", "无法解析", 10])
+        refunds.append(["Z", "2099-01-01", 3])
+        report = book.create_sheet("月报")
+        report.append(["月份", "GMV(元)", "有效订单数"])
+        report.append(["2026-01", 100, 1])
+        categories = book.create_sheet("品类报表")
+        categories.append(["品类", "销量（件）"])
+        categories.append(["食品", 5])
+        book.save(path)
+
+
+def verify_quality(base, folder):
+    path = folder / "quality.xlsx"
+    retail_fixture(path)
+    def call(route, payload=None):
+        return verify.fetch(base, "/api/" + route, payload)
+
+    opened = call("import", {"path": str(path)})
+    q = opened["quality"]
+    assert not q["repeat"] and call("import", {"path": str(path)})["quality"]["repeat"]
+    assert q["statuses"] == {"已支付": 1, "未知渠道": 1}
+    assert q["paid"] == {"明细": 4, "零或空单价": 2, "负数量": 1, "POST": 1}
+    assert q["numbers"]["数量"]["min"] == -1 and q["dates"]["下单时间"]["gaps"] == ["2026-02"]
+    for name in ("负数量", "负金额", "零单价", "空单价", "孤儿明细", "孤儿退款", "未来日期", "日期解析失败",
+                 "月份缺口", "未知或空状态", "同一订单多国家", "同一订单多客户", "同一订单多币种", "重复明细行"):
+        check = q["checks"][name]
+        assert check["count"] == (2 if name in ("孤儿明细", "孤儿退款") else 1), check
+        assert check["samples"][0]["cell"] and check["samples"][0]["condition"]
+    assert {k:v[0] for k,v in q["codes"].items()} == {"M":"调整", "DOT":"运费", "POST":"运费", "SKU-A":"商品"}
+    rules = {k:opened["rules"][k] for k in ("gmv", "units")}
+    rules["gmv"]["refund_cutoff"] = "none"
+    rules["units"]["category_source"] = "items"
+    packet = {"path":str(path), "rules":rules, "version":opened["version"], "months":["2026-01"],
+              "confirmed_fields":rules, "mode":"excel"}
+    skip = ["运费", "调整", "费用"]
+    def run(**policy):
+        return call("run", {**packet, "item_policy":policy})
+    def values(result):
+        return tuple(result["metrics"][key]["rows"][0]["expected"] for key in ("gmv", "units"))
+    original = run()
+    assert values(original) == (125, 7) and original["quality"]["repeat"]
+    assert values(run(gmv=skip)) == (100, 7)
+    assert values(run(units=skip)) == (125, 5)
+    assert values(run(gmv=skip, units=skip, classes={"DOT":"商品"})) == (110, 6)
+    passed = run(gmv=skip, units=skip)
+    assert values(passed) == (100, 5) and "100.0%" in passed["conclusion"]["summary"]
+    assert "未覆盖" in passed["conclusion"]["scope"] and "未选指标" in passed["conclusion"]["scope"]
+    assert len(original["conclusion"]["top"]) == 2
+    def report(identity):
+        return call(f"history/{identity}")
+    def row(result):
+        return result["metrics"]["gmv"]["rows"][0]
+    call("verdict", {"run_id":original["id"], "metric":"gmv", "bucket":"2026-01", "verdict":"已修复"})
+    assert row(report(original["id"]))["retest"]["status"] == "待复验"
+    assert "retest" not in row(run(gmv=skip))
+    assert run(gmv=skip)["unverifiable"][0]["status"] == "无法复验"
+    assert row(report(original["id"]))["retest"]["status"] == "无法复验"
+    assert "retest" not in row(call("run", {**packet, "months":opened["months"]}))
+    again = run()
+    assert row(again)["retest"]["status"] == "复验未通过"
+    assert row(report(original["id"]))["retest"]["run_id"] == again["id"]
+    with closing(load_workbook(path)) as book:
+        book["月报"]["B2"] = 125
+        book.save(path)
+    packet["version"] = call("import", {"path":str(path)})["version"]
+    final = run()
+    assert row(final)["retest"] == row(report(original["id"]))["retest"] == {
+        "status":"已复验", "original":original["id"], "run_id":final["id"]}
+    assert row(report(again["id"]))["retest"]["status"] == "复验未通过"
+    with closing(load_workbook(path)) as book:
+        book["订单明细"]["E2"] = 94
+        book.save(path)
+    packet["version"] = call("import", {"path":str(path)})["version"]
+    assert "明细合计不符" in run(gmv=skip)["metrics"]["gmv"]["blocked"]
+    from urllib.request import urlopen
+    with urlopen(base + "/api/markdown/" + str(final["id"])) as response:
+        text = response.read().decode()
+        assert "已复验" in text and "建议动作" in text and "复验条件" in text and "稽核结论" in text
+        assert all(f"#run-{identity}" in text for identity in (final["id"], original["id"]))
+
+
+def verify_datasets(base, folder):
+    def call(route, data):
+        return verify.fetch(base, "/api/" + route, data)
+
+    def sources(month, change=False):
+        orders = folder / f"订单{month}月.csv"
+        amount = "新金额" if change else "收款"
+        orders.write_text(f"订单号,下单时间,订单状态,{amount}\n"
+                          f'001,2026{month}02,１,"1,234.56"\n002,2026{month}02,2,10\n'
+                          f"003,2026{month}02,3,3\n004,2026{month}02,ＰａＩＤ,1\n", encoding="gb18030")
+        items = folder / f"明细{month}月.tsv"
+        items.write_text("订单号\t品类\t数量\n001\t食品\t3\n004\t食品\t1\n", encoding="utf-8-sig")
+        report = folder / f"月报{month}月.csv"
+        report.write_text(f"月份,GMV,有效订单数\n2026-{month},1235.56,2\n", encoding="utf-8")
+        files = {"path":"\n".join(map(str, (orders, items, report)))}
+        preview = call("files/preview", files)
+        assert [s["reader"] for s in preview["sheets"]] == ["gb18030", "utf-8-sig", "utf-8"]
+        assert preview["sheets"][0]["rows"][1] == ["001", f"2026{month}02", "１", "1,234.56"]
+        return {**files, "preview_digest":preview["digest"]}
+
+    data = sources("01")
+    try:
+        call("import", {**data, "preview_digest":"old"})
+    except HTTPError as e:
+        assert "预览" in json.load(e)["error"]
+    else:
+        raise AssertionError("未确认文本来源")
+    opened = call("import", data)
+    assert call("preflight", data)["layout"] == opened["layout"]
+    assert opened["layout"]["04"]["fields"]["数量"] == 3
+    layout = opened["layout"]
+    layout["03"]["fields"]["商品金额"] = 4
+    opened = call("import", {**data, "mapping":layout, "save_mapping":True})
+    states = {"1":"已支付", "2":"已取消", "3":"已退款", "paid":"已支付"}
+    rules = {"gmv":verify_formats.RULE, "orders":{k:verify_formats.RULE[k] for k in ("time_field","states","deduplicate")}}
+    packet = {**data, "mapping":layout, "version":opened["version"], "mode":"excel", "rules":rules,
+              "months":opened["months"], "confirmed_fields":rules, "state_mapping":states, "gmv_unit":"GBP"}
+    run = call("run", packet)
+    assert run["state_mapping"]["after"] == {"已支付":2, "已取消":1, "已退款":1}
+    assert run["state_mapping"]["before"]["ＰａＩＤ"] == 1 and run["state_mapping"]["mapping"] == states
+    assert audit.run_definitions(run)["gmv"]["unit"] == "GBP"
+    assert [(run["metrics"][k]["rows"][0]["status"],run["metrics"][k]["rows"][0]["expected"])
+            for k in rules] == [("通过",1235.56),("通过",2)]
+    assert "映射后" in server.report_md.render(run)
+    exported = call("baselines/export", {"run_id":run["id"]})
+    with closing(load_workbook(exported["path"])) as book:
+        assert book["07_月度基线"]["B2"].value == 1235.56
+        assert any(row[0] == "映射后行数" for row in book["基线说明"].values)
+    changed = call("run", {**packet,"state_mapping":{**states,"2":"已退款"}})
+    assert "口径变更" in changed["group_baselines"]["gmv"]["2026-01"]["reason"] and not changed["drift"]
+    again = call("import", data)
+    assert again["quality"]["statuses"] == run["state_mapping"]["before"]
+    feb = sources("02")
+    second = call("import", feb)
+    assert call("preflight", feb)["layout"] == second["layout"]
+    assert second["layout"]["03"]["fields"]["商品金额"] == 4 and "复用" in second["plan_status"]
+    changed = call("import", sources("03", True))
+    assert changed["mapping_changed"] == ["订单主表"] and not changed["version"]
+    assert "商品金额" not in changed["layout"]["03"]["fields"]
+    items = folder / "items.csv"
+    items.write_text("订单编号,品类,数量\n001,办公用品,3\n004,办公用品,2", encoding="utf-8")
+    files = {"path":data["path"].splitlines()[0] + "\n" + str(items)}
+    files["preview_digest"] = call("files/preview",files)["digest"]
+    opened = call("import",files)
+    rule = {"units":{"time_field":"下单时间","states":["已支付"],"deduplicate":True,"category_source":"items"}}
+    packet = {**files,"version":opened["version"],"months":opened["months"],"state_mapping":states,
+              "rules":rule,"confirmed_fields":rule}
+    assert call("run",{**packet,"mode":"simulation_base"})["metrics"]["units"]["rows"][0]["expected"] == 5
+    assert "品类报表" in call("run",{**packet,"mode":"excel"})["metrics"]["units"]["blocked"]
+
+
+def verify_confirmations(base, folder):
+    path = folder / "dates.xlsx"
+    verify_formats.make_case(path, day="03/04/2026", amount="1,234", month="2026-03", reported=1234)
+
+    def call(route, data):
+        return verify.fetch(base, "/api/" + route, {"path":str(path), **data})
+
+    def rejected(payload, text):
+        try:
+            call("run", payload)
+        except HTTPError as error:
+            assert text in json.load(error)["error"]
+        else:
+            raise AssertionError("未确认的格式或口径被接受")
+
+    opened = call("import", {})
+    assert {s["cell"] for s in opened["format_risks"]["03"].values()} == {"C3", "D3"}
+    rules = {"gmv":verify_formats.RULE}
+    packet = {"rules":rules, "confirmed_fields":rules, "mode":"excel", "months":["2026-03"],
+              "version":opened["version"]}
+    rejected(packet, "格式有歧义")
+    layout = opened["layout"]
+    layout["03"].update(decimal="dot", date_order="mdy")
+    opened = call("import", {"mapping":layout})
+    packet.update(mapping=layout, version=opened["version"])
+    assert not opened["format_risks"]
+    sql = "SELECT '2026-03' AS bucket,1234 AS value UNION ALL SELECT '2026-04',99"
+    run = call("run", {**packet,"report_sql":{"gmv":sql}})
+    assert run["metrics"]["gmv"]["rows"][0]["status"] == "通过"
+    assert run["metrics"]["gmv"]["sql_checks"]["business"]["rule"]["different"] == 0
+    assert "月/日/年" in server.report_md.render(run)
+    layout["03"].update(decimal="comma",date_order="dmy")
+    opened = call("import", {"mapping":layout})
+    assert opened["period"]["detail"] == ["2026-04"]
+    run = call("run", {**packet,"version":opened["version"],"months":["2026-04"]})
+    assert run["metrics"]["gmv"]["rows"][0]["expected"] == 1.234
+    assert run["period"]["excluded_report"] == ["2026-03"]
+    assert audit.numeric("1.234,56","dot") == "1.234,56"
+    assert audit.numeric("1.234,56","comma") == 1234.56
+    assert audit.layout.split_unit("成交金额(净额)") == ("成交金额(净额)", "")
+    assert audit.layout.split_unit("成交金额(NET)") == ("成交金额(NET)", "")
+    verify_formats.make_case(path, amount=1234.56)
+    note = "GMV：按下单时间归属；状态仅含「已支付」；不扣退款。"
+    opened = call("import", {"document":note})
+    assert opened["extracted"]["gmv"]["refund_cutoff"]["state"] == "已识别"
+    revised = {"gmv":{**verify_formats.RULE, "refund_cutoff":"snapshot"}}
+    rejected({"months":opened["months"],"version":opened["version"],"rules":revised,"confirmed_fields":rules,
+              "mode":"excel","document":note}, "逐项确认")
+
+    with closing(load_workbook(path)) as book:
+        book["交易"]["E1"] = "币种"
+        book["交易"]["E3"] = "GBP"
+        book["交易"].append(["Y", "已支付", "2026-01-02", 0, "USD"])
+        book.save(path)
+    opened = call("import", {})
+    result = call("run", {"months":opened["months"],"version":opened["version"],"rules":rules,
+                          "confirmed_fields":rules,"mode":"excel","gmv_unit":"GBP"})
+    assert "跨币种" in result["metrics"]["gmv"]["blocked"]
 
 
 def verify_cache(path):
@@ -94,11 +577,19 @@ def main():
         folder = Path(d)
         path = fixture(folder)
         verify_cache(path)
+        verify_formats.matrix(folder)
+        http.reports_dir = folder / "reports"
         http.history_path = history = folder / "test.sqlite3"
         base = f"http://127.0.0.1:{http.server_port}"
         thread = Thread(target=http.serve_forever, daemon=True)
         thread.start()
         try:
+            verify_preflight(base, http, path)
+            verify_isolation(base, folder)
+            verify_scope(base, folder)
+            verify_quality(base, folder)
+            verify_datasets(base, folder)
+            verify_confirmations(base, folder)
             verify.verify_model_numbers(history)
             verify.verify_cloud(base, verify.verify_flexible_input(base, history), history)
             verify.verify_unmapped_workbook(base, history)

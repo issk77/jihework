@@ -1,6 +1,7 @@
 """Build an Excel handoff from the exact rows selected in the dashboard."""
 
 from contextlib import closing
+from decimal import Decimal, ROUND_HALF_UP
 from io import BytesIO
 from math import ceil
 from unicodedata import east_asian_width
@@ -10,9 +11,12 @@ from openpyxl.cell.cell import ILLEGAL_CHARACTERS_RE
 from openpyxl.styles import Alignment, Border, Font, PatternFill, Side
 from openpyxl.utils import get_column_letter
 
-from audit import run_definitions
+from audit import isolation_notice, run_definitions, period_text
+from workbook_layout import split_unit
 from evidence import collect
 import agent_review
+import audit
+import report_md
 
 
 HEADERS = ("指标", "分组", "状态", "报表值", "重算值", "差额（报表减重算）", "原报表单元格", "证据状态", "可能原因与核对项",
@@ -104,8 +108,29 @@ def build_export(run, selection, review=None):
     with BytesIO() as output, closing(Workbook()) as book:
         sheet = book.active
         sheet.title = "筛查结果"
-        context = f"运行 #{run['id']}    筛查 {len(rows)} 组    {run['name']}"
+        context = f"运行 #{run['id']}    筛查 {len(rows)} 组    {run['name']}    {period_text(run)}"
+        if run.get("gaps"):
+            context += f"    有 {len(run['gaps'])} 项口径无文档依据"
+        info = book.create_sheet("运行说明")
+        info.column_dimensions["A"].width = 36
+        info.column_dimensions["B"].width = 100
+        add_context(info, run)
         setup_sheet(sheet, "指标对账筛查结果", context, HEADERS, widths)
+        if notice := isolation_notice(run):
+            sheet.merge_cells("B4:N4")
+            set_cell(sheet["B4"], notice)
+            sheet["B4"].font = Font(bold=True, color="9B3500")
+            sheet["B4"].alignment = Alignment(wrap_text=True)
+            sheet.row_dimensions[4].height = 45
+        if issues := run.get("issues"):
+            problems = book.create_sheet("行级问题")
+            sizes = (12, 25, 12, 18, 30, 24, 32, 12)
+            setup_sheet(problems, "本次运行的行级问题", notice or "未隔离任何行。", (
+                "级别", "工作表", "单元格", "字段", "原值", "问题", "建议动作", "已隔离"), sizes)
+            for index, issue in enumerate(issues, 8):
+                add_row(problems, index, (issue["severity"], issue["sheet"], issue["cell"], issue["field"],
+                                         issue["raw"], issue["problem"], issue["action"],
+                                         "是" if issue["isolated"] else "否"), sizes)
         for index, (metric, row) in enumerate(rows, 8):
             candidates = [item for item in evidence if item["metric"] == metric and row["bucket"] in item["buckets"]]
             evidence_ids.update(item["id"] for item in candidates)
@@ -122,7 +147,14 @@ def build_export(run, selection, review=None):
                 f"#{previous['run_id']} {previous['verdict']} {previous['note']}" if previous else None,
                 accepted.get(metric),
             ), widths, definitions[metric]["excel_format"])
-        sheet.auto_filter.ref = f"B7:N{7 + len(rows)}"
+            spec = definitions[metric]
+            baseline = run.get("group_baselines", {}).get(metric, {}).get(row["bucket"], {})
+            for col, value in enumerate((spec.get("unit"), baseline.get("source"), baseline.get("reason")), 15):
+                set_cell(sheet.cell(index, col), value)
+        for col, title in enumerate(("单位", "基线来源", "不可比原因"), 15):
+            sheet.cell(7, col, title)
+            sheet.column_dimensions[get_column_letter(col)].width = 36
+        sheet.auto_filter.ref = f"B7:Q{7 + len(rows)}"
         if any(row.get("drilldown") for _, row in rows):
             details = book.create_sheet("偏差下钻")
             detail_widths = (16, 16, 14, 30, 18, 22, 50)
@@ -163,3 +195,98 @@ def build_export(run, selection, review=None):
                                         "、".join(ref for ref in item["evidence_ids"] if ref in evidence_ids)), widths)
         book.save(output)
         return output.getvalue()
+
+
+def baseline_bytes(run):
+    """Write the approved recomputation, never the business report values."""
+    groups = {}
+    for key, spec in run_definitions(run).items():
+        result = run["metrics"][key]
+        if result.get("blocked"):
+            if run.get("strict_evidence") and any(g["metric"] == key for g in run["gaps"]):
+                continue
+            raise ValueError(f"{spec['label']} 未完成，无法导出基线。{result['blocked']}")
+        values = {r["bucket"]: r["expected"] for r in result.get("rows", [])}
+        if not values or any(v is None for v in values.values()):
+            raise ValueError(f"{spec['label']} 缺少重算值，无法生成完整基线。")
+        groups.setdefault(spec["report"], []).append((spec, values))
+    if not groups:
+        raise ValueError("没有可导出的重算指标，请核对口径。")
+    with closing(Workbook()) as book, BytesIO() as stream:
+        book.remove(book.active)
+        for role, entries in sorted(groups.items()):
+            sheet = book.create_sheet("07_月度基线" if role == "07" else "08_品类基线")
+            sheet.freeze_panes = "B2"
+            sheet.column_dimensions["A"].width = 24
+            set_cell(sheet["A1"], entries[0][0]["grain"])
+            buckets = sorted({key for _, values in entries for key in values})
+            for row, bucket in enumerate(buckets, 2):
+                set_cell(sheet.cell(row, 1), bucket)
+            for col, (spec, values) in enumerate(entries, 2):
+                name, _ = split_unit(spec["column"])
+                header = f"{name}({spec['unit']})" if spec["unit"] else name
+                set_cell(sheet.cell(1, col), header)
+                sheet.column_dimensions[get_column_letter(col)].width = max(22, len(header) * 2)
+                for row, bucket in enumerate(buckets, 2):
+                    if bucket not in values:
+                        continue
+                    number = Decimal(str(values[bucket]))
+                    rounded = number.quantize(Decimal(1).scaleb(-spec["precision"]), rounding=ROUND_HALF_UP)
+                    if not spec["precision"] and rounded != number:
+                        raise ValueError(f"{spec['label']} 的重算值不符合整数精度。")
+                    cell = sheet.cell(row, col, float(rounded))
+                    cell.number_format = spec["excel_format"]
+            for cell in sheet[1]:
+                cell.font = Font(bold=True, color=INK)
+                cell.fill = PatternFill("solid", fgColor="E9F2F6")
+        info = book.create_sheet("基线说明")
+        info.column_dimensions["A"].width = 32
+        info.column_dimensions["B"].width = 100
+        info.append(["来源", "本工作台重算，使用本次确认口径，非独立第三方结果。"])
+        info.append(["隔离", isolation_notice(run) or "未隔离"])
+        add_context(info, run)
+        book.save(stream)
+        return stream.getvalue()
+
+
+def add_context(sheet, run):
+    def append(label, text):
+        row = sheet.max_row + 1
+        set_cell(sheet.cell(row, 1), label)
+        set_cell(sheet.cell(row, 2), text)
+
+    append("稽核期间", period_text(run))
+    for fmt in audit.format_labels(run):
+        append("解析格式", fmt)
+    for key, scope in run.get("period", {}).get("metrics", {}).items():
+        append(key + " · " + scope["field"], "明细月份 " + "、".join(scope["detail"]))
+    if state := run.get("state_mapping"):
+        append("订单状态映射版本", state["version"])
+        for label, key in (("原值 → 规范值", "mapping"), ("映射前行数", "before"), ("映射后行数", "after")):
+            for raw, value in state[key].items():
+                append(label, f"{raw} → {value}")
+    for gap in run.get("unverifiable", []):
+        append("无法复验", f"#{gap['original']} · {gap['metric']} · {gap['bucket']} · {gap['reason']}")
+    for key, result in run["metrics"].items():
+        for row in result.get("rows", []):
+            if test := row.get("retest"):
+                append(test["status"], f"{key} · {row['bucket']} · 原报告 #{test['original']} · 复跑 {test.get('run_id') or '待运行'}")
+    if run.get("baseline_origin"):
+        append("基线来源", run["baseline_origin"])
+    if info := run.get("baseline_info"):
+        append("基线来源", info["source"])
+        append("基线期间", "、".join(info.get("months") or []) or "不可验证")
+        if info.get("version_note"):
+            append("版本说明", info["version_note"])
+    if "conversion" in run["rules"]:
+        append("转化率", "对账明细保留小数值。")
+    for key, label in audit.TIME_LABELS.items():
+        append(label, run.get("timing", {}).get(key, "未提供"))
+    definitions = run_definitions(run)
+    for spec in definitions.values():
+        append(spec["label"], f"单位 {spec.get('unit') or '未注明'} · 口径版本 {spec.get('version', '不可验证')}")
+    if gaps := run.get("gaps"):
+        append("缺少文档依据", f"{len(gaps)} 项 · " + ("已阻断相关指标" if run["strict_evidence"] else "已逐项确认"))
+        for gap in gaps:
+            append(definitions[gap["metric"]]["label"] + " · " + gap["label"],
+                   gap["source"] + " · " + report_md.display(gap["field"], gap["value"]))

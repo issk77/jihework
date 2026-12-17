@@ -1,0 +1,157 @@
+{
+  "ambiguous": {
+    "03": {
+      "candidates": [
+        {
+          "fields": {
+            "order_id": 1,
+            "下单时间": 3,
+            "商品金额": 4,
+            "订单状态": 2
+          },
+          "header": 2,
+          "sheet": "华东"
+        },
+        {
+          "fields": {
+            "order_id": 1,
+            "下单时间": 3,
+            "商品金额": 4,
+            "订单状态": 2
+          },
+          "header": 2,
+          "sheet": "华北"
+        }
+      ],
+      "reason": "按命中字段数和表名加分计算，并列最高 4 分。",
+      "score": 4
+    }
+  },
+  "layout": {
+    "07": {
+      "fields": {
+        "月份": 1,
+        "有效订单数": 2
+      },
+      "header": 1,
+      "sheet": "财务"
+    }
+  },
+  "missing": {
+    "conversion": {
+      "06": [
+        "session_id",
+        "会话时间",
+        "会话结果"
+      ],
+      "07": [
+        "下单转化率"
+      ]
+    },
+    "gmv": {
+      "03": [
+        "order_id",
+        "下单时间或支付时间",
+        "商品金额",
+        "订单状态"
+      ],
+      "07": [
+        "GMV(元)"
+      ]
+    },
+    "orders": {
+      "03": [
+        "order_id",
+        "下单时间或支付时间",
+        "订单状态"
+      ]
+    },
+    "units": {
+      "03": [
+        "order_id",
+        "下单时间或支付时间",
+        "订单状态"
+      ],
+      "04": [
+        "order_id",
+        "品类",
+        "数量"
+      ],
+      "08": [
+        "品类",
+        "销量(件)"
+      ]
+    }
+  },
+  "parse_risks": [
+    {
+      "cell": "A2",
+      "column": 1,
+      "field": "月份",
+      "problem": "月份无法识别",
+      "raw": "未知月份",
+      "row": 2,
+      "sheet": "财务"
+    }
+  ],
+  "unrecognized": {
+    "02": {
+      "fields": {},
+      "header": null,
+      "missing": [
+        "product_id",
+        "品类"
+      ],
+      "sheet": null
+    },
+    "04": {
+      "fields": {
+        "order_id": 1
+      },
+      "header": 2,
+      "missing": [
+        "数量"
+      ],
+      "sheet": "华东"
+    },
+    "05": {
+      "fields": {
+        "order_id": 1
+      },
+      "header": 2,
+      "missing": [
+        "退款时间",
+        "退款金额"
+      ],
+      "sheet": "华东"
+    },
+    "06": {
+      "fields": {},
+      "header": null,
+      "missing": [
+        "session_id",
+        "会话时间",
+        "会话结果"
+      ],
+      "sheet": null
+    },
+    "08": {
+      "fields": {},
+      "header": null,
+      "missing": [
+        "品类",
+        "销量(件)"
+      ],
+      "sheet": null
+    },
+    "09": {
+      "fields": {},
+      "header": null,
+      "missing": [
+        "指标名称",
+        "计算规则"
+      ],
+      "sheet": null
+    }
+  }
+}

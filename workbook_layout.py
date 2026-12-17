@@ -4,7 +4,7 @@ from datetime import date, datetime
 import re
 import unicodedata
 
-from metric_registry import REGISTRY, REPORTS
+from metric_registry import REGISTRY, REPORTS, PARSING
 
 
 DOCUMENT = tuple(REGISTRY["document_columns"])
@@ -13,6 +13,11 @@ LABELS = {
     "06": "会话表", "07": "月度报表", "08": "品类报表", "09": "指标口径",
 }
 ALIASES = {
+    "单价": ("商品单价", "unit_price", "price"),
+    "国家": ("国家地区", "国家/地区", "country", "country_code", "收货国家"),
+    "客户": ("客户编号", "客户ID", "用户ID", "customer_id", "customer", "user_id"),
+    "币种": ("货币", "货币代码", "currency", "currency_code", "金额币种"),
+    "金额单位": ("货币单位", "单位", "amount_unit"),
     "product_id": ("商品ID", "商品编号", "SKU", "SKU ID", "item_id"),
     "order_id": ("订单ID", "订单号", "订单编号", "order_no", "order_number"),
     "下单时间": ("订单时间", "下单日期", "订单日期", "order_date", "order_time", "created_at"),
@@ -31,7 +36,7 @@ ALIASES = {
     "会话时间": ("访问时间", "会话日期", "session_date", "session_time", "visit_time"),
     "会话结果": ("访问状态", "转化状态", "会话状态", "session_result", "session_status", "event_result"),
     "月份": ("月度", "统计月", "报表月份", "年月", "month", "report_month", "period"),
-    "GMV(元)": ("GMV", "成交总额", "交易总额", "成交额(元)", "gmv_yuan"),
+    "GMV(元)": ("GMV", "成交总额", "交易总额", "成交金额", "成交金额(含税)", "成交额(元)", "gmv_yuan"),
     "有效订单数": ("有效单量", "成交订单数", "valid_orders", "valid_order_count"),
     "下单转化率": ("下单转化率(%)", "会话转化率", "conversion_rate", "order_conversion_rate"),
     "销量(件)": ("销量", "销售件数", "销量件数", "units_sold", "sales_quantity"),
@@ -59,22 +64,40 @@ def header_key(value):
     return re.sub(r"[\s_\-]+", "", unicodedata.normalize("NFKC", str(value)).strip().casefold())
 
 
-def columns_for(headers, fields):
+UNIT_SUFFIX = re.compile(r"\s*\(\s*(GBP|USD|EUR|CNY|HKD|JPY|元|万元|单|件|笔|个|%|英镑|美元|欧元|人民币)\s*\)$", re.I)
+UNIT_NAMES = {"英镑": "GBP", "美元": "USD", "欧元": "EUR", "人民币": "元", "CNY": "元"}
+
+
+def split_unit(value):
+    text = unicodedata.normalize("NFKC", str(value)).strip()
+    match = UNIT_SUFFIX.search(text)
+    if not match:
+        return text, ""
+    unit = match[1].upper()
+    return text[:match.start()], UNIT_NAMES.get(unit, unit)
+
+
+def columns_for(headers, fields, conflicts=None):
     by_header = {}
     for column, name in enumerate(headers, 1):
         if name is not None and str(name).strip():
-            by_header.setdefault(header_key(name), []).append(column)
+            by_header.setdefault(header_key(split_unit(name)[0]), []).append(column)
     mapped = {}
     for field in fields:
-        matches = by_header.get(header_key(field), [])
-        if not matches:
-            named_status = by_header.get("statusname", []) if field == "订单状态" else []
-            matches = named_status if len(named_status) == 1 else list(dict.fromkeys(
-                col for alias in ALIASES.get(field, ()) for col in by_header.get(header_key(alias), [])
-            ))
+        keys = {header_key(split_unit(name)[0]) for name in (field, *ALIASES.get(field, ()))}
+        matches = sorted({col for key in keys for col in by_header.get(key, ())})
         if len(matches) == 1:
             mapped[field] = matches[0]
+        elif matches and conflicts is not None:
+            conflicts[field] = {"status": "冲突", "columns": [
+                {"index": col, "name": headers[col - 1], "unit": split_unit(headers[col - 1])[1]}
+                for col in matches]}
     return mapped
+
+
+def mapped_units(headers, item):
+    return {key: unit for key, col in item["fields"].items()
+            if (unit := split_unit(headers[col - 1])[1])}
 
 
 def available_sheets(book):
@@ -90,22 +113,41 @@ def available_sheets(book):
     return result
 
 
-def infer(catalog, fields_by_role):
+def missing_signature(role, fields):
+    missing = list(SIGNATURES[role])
+    if role == REGISTRY["defaults"]["time_field"]["role"]:
+        missing.append("或".join(REGISTRY["fields"]["time_field"]["options"]))
+    if role in REPORTS and len(fields) > 2:
+        missing.append("或".join(fields[1:]))
+    return missing
+
+
+def infer(catalog, fields_by_role, diagnostics=None):
     layout = {}
     for role, fields in fields_by_role.items():
         candidates = []
+        near = []
         for sheet in catalog:
             for number, headers in enumerate(sheet["headers"], 1):
-                fields_map = columns_for(headers, fields)
-                if not set(SIGNATURES[role]) <= fields_map.keys():
-                    continue
+                conflicts = {}
+                fields_map = columns_for(headers, fields, conflicts)
+                if diagnostics is not None and conflicts:
+                    diagnostics.setdefault("conflicts", {}).setdefault(role, []).append({
+                        "sheet": sheet["name"], "header": number, "fields": conflicts})
+                missing = sorted(set(SIGNATURES[role]) - fields_map.keys())
                 names = {header_key(value) for value in headers if value is not None}
-                if role == "02" and ("orderid" in names or "订单号" in names or "订单id" in names):
+                if role == "02" and names.intersection({"orderid", "订单号", "订单id"}):
                     continue
-                if role == REGISTRY["defaults"]["time_field"]["role"] and not (
-                        REGISTRY["fields"]["time_field"]["options"].keys() & fields_map.keys()):
-                    continue
-                if role in REPORTS and len(fields_map) < 2:
+                if role == REGISTRY["defaults"]["time_field"]["role"]:
+                    choices = REGISTRY["fields"]["time_field"]["options"].keys()
+                    if not choices & fields_map.keys():
+                        missing.append("或".join(choices))
+                if role in REPORTS and len(fields) > 2 and not set(fields[1:]).intersection(fields_map):
+                    missing.append("或".join(fields[1:]))
+                if missing:
+                    if diagnostics is not None and (fields_map or conflicts):
+                        near.append({"sheet": sheet["name"], "header": number, "fields": fields_map,
+                                     "missing": missing})
                     continue
                 score = len(fields_map)
                 if sheet["name"].startswith(role + "_"):
@@ -118,7 +160,35 @@ def infer(catalog, fields_by_role):
             best = [item for score, item in candidates if score == highest]
             if len(best) == 1:
                 layout[role] = best[0]
+            elif diagnostics is not None:
+                diagnostics["ambiguous"][role] = {
+                    "score": highest, "candidates": best,
+                    "reason": f"按命中字段数和表名加分计算，并列最高 {highest} 分。",
+                }
+        elif diagnostics is not None:
+            diagnostics["unrecognized"][role] = min(
+                near, key=lambda item: (len(item["missing"]), -len(item["fields"])),
+                default={"sheet": None, "header": None, "fields": {}, "missing": missing_signature(role, fields)},
+            )
     return layout
+
+
+def describe(catalog, fields_by_role, resolved):
+    info = {"ambiguous": {}, "unrecognized": {}, "conflicts": {}}
+    infer(catalog, fields_by_role, info)
+    result = {}
+    for role in fields_by_role:
+        item = resolved.get(role)
+        if item:
+            state = {"status": "已识别", **item}
+        elif role in info["ambiguous"]:
+            state = {"status": "歧义", **info["ambiguous"][role]}
+        else:
+            state = {"status": "未识别", **info["unrecognized"].get(role, {"reason": "已手动取消映射"})}
+        state["conflicts"] = [entry for entry in info["conflicts"].get(role, [])
+                              if not item or (item["sheet"], item["header"]) == (entry["sheet"], entry["header"])]
+        result[role] = state
+    return result
 
 
 def resolve(catalog, fields_by_role, override=None, read_header=None):
@@ -148,6 +218,11 @@ def resolve(catalog, fields_by_role, override=None, read_header=None):
         if len(set(fields.values())) != len(fields):
             raise ValueError(f"{LABELS[role]} 有多个字段用了同一列。")
         result[role] = {"sheet": sheet, "header": row, "fields": fields}
+        for key, options in (("decimal", ("dot", "comma")), ("date_order", ("dmy", "mdy"))):
+            if key in item:
+                if item[key] not in options:
+                    raise ValueError(f"{LABELS[role]} 的数字或日期格式无效。")
+                result[role][key] = item[key]
     return result
 
 
@@ -174,7 +249,7 @@ def mapped_rows(sheet, item):
     return rows
 
 
-def canonical_date(value, month_only=False):
+def canonical_date(value, month_only=False, date_order=None):
     if isinstance(value, (date, datetime)):
         return value.strftime("%Y-%m") if month_only else value.isoformat(sep=" ") if isinstance(value, datetime) else value.isoformat()
     if value is None or value == "":
@@ -182,12 +257,32 @@ def canonical_date(value, month_only=False):
     text = unicodedata.normalize("NFKC", str(value)).strip()
     if month_only and re.fullmatch(r"\d{6}", text):
         text = text[:4] + "-" + text[4:]
-    text = text.replace("年", "-").replace("月", "-").replace("日", "").replace("/", "-")
-    m = re.fullmatch(r"(\d{4})-(\d{1,2})(?:-(\d{1,2})([ T].*)?)?-?", text)
-    if not m or (not month_only and not m[3]):
-        return text
-    try:
-        stamp = date(int(m[1]), int(m[2]), int(m[3] or 1)).isoformat()
-    except ValueError:
-        return text
-    return stamp[:7] if month_only else stamp + (m[4] or "")
+    if month_only and "%Y.%m.%d" in PARSING["date_formats"] and re.fullmatch(r"\d{4}\.\d{1,2}", text):
+        text = text.replace(".", "-")
+    standard = text.replace("年", "-").replace("月", "-").replace("日", "").replace("/", "-")
+    match = re.fullmatch(r"(\d{4})-(\d{1,2})(?:-(\d{1,2})([ T].*)?)?-?", standard)
+    if match and (month_only or match[3]):
+        try:
+            stamp = date(int(match[1]), int(match[2]), int(match[3] or 1)).isoformat()
+            if match[4]:
+                datetime.fromisoformat(stamp + match[4])
+        except ValueError:
+            return str(value)
+        return stamp[:7] if month_only else stamp + (match[4] or "")
+    # A compact date must have all eight digits. strptime alone accepts shorter strings.
+    candidates = set()
+    formats = PARSING["date_formats"]
+    if date_order and re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}", text):
+        formats = ["%d/%m/%Y" if date_order == "dmy" else "%m/%d/%Y"]
+    for fmt in formats:
+        if fmt == "%Y%m%d" and not re.fullmatch(r"\d{8}", text):
+            continue
+        try:
+            parsed = datetime.strptime(text, fmt)
+        except ValueError:
+            continue
+        candidates.add(parsed.date().isoformat())
+    if len(candidates) != 1:
+        return str(value)
+    stamp = candidates.pop()
+    return stamp[:7] if month_only else stamp

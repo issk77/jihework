@@ -27,6 +27,13 @@
     },
     "06": {"table": "sessions", "columns": {"session_id": "TEXT", "会话时间": "TEXT", "会话结果": "TEXT"}}
   },
+  "parsing": {
+    "date_formats": ["%Y%m%d", "%Y.%m.%d", "%d/%m/%Y"],
+    "currency_symbols": ["$", "£", "€"],
+    "multipliers": {"万": 10000, "千": 1000},
+    "european_decimal": true,
+    "accounting_negative": true
+  },
   "date_fields": ["下单时间", "会话时间", "支付时间", "退款时间"],
   "document_columns": ["指标名称", "业务定义", "计算规则", "备注 / 口径说明"],
   "document_signature": ["指标名称", "计算规则"],
@@ -60,6 +67,7 @@
   },
   "metrics": {
     "gmv": {
+      "unit": "元",
       "label": "月度 GMV",
       "document": "GMV",
       "related": ["月份归属"],
@@ -87,6 +95,7 @@
       "next_check": "先核对报表使用的订单状态、金额字段和退款截止日，再用同一个月的订单明细追查差额。"
     },
     "orders": {
+      "unit": "单",
       "label": "有效订单数",
       "document": "有效订单数",
       "related": ["月份归属"],
@@ -107,6 +116,7 @@
       "next_check": "取一个有偏差的月份，逐项对照报表的日期字段、有效状态和 COUNT 使用的订单键。"
     },
     "conversion": {
+      "unit": "%",
       "label": "下单转化率",
       "document": "下单转化率",
       "related": [],
@@ -124,6 +134,7 @@
       "next_check": "分别提取报表分子和分母，核对成功事件、会话去重键和访问范围。"
     },
     "units": {
+      "unit": "件",
       "label": "品类销量",
       "document": "销量",
       "related": ["有效订单数", "月份归属", "品类"],
