@@ -3,6 +3,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
+from uuid import uuid4
 
 
 def initial_schema(db):
@@ -42,7 +43,13 @@ def initial_schema(db):
     db.execute("SELECT digest,evidence FROM baseline_exports LIMIT 0")
 
 
-MIGRATIONS = (initial_schema,)
+def check_cache_schema(db):
+    db.execute("""CREATE TABLE IF NOT EXISTS model_checks (
+        fingerprint TEXT PRIMARY KEY, result TEXT NOT NULL
+    )""")
+
+
+MIGRATIONS = (initial_schema, check_cache_schema)
 
 
 def backup(path, reason):
@@ -57,7 +64,25 @@ def backup(path, reason):
     return target
 
 
+class SessionHistory:
+    """Keep one in-memory database alive across the dashboard's request threads."""
+
+    def __init__(self):
+        self.identity = uuid4().hex
+        self.uri = f"file:audit-{self.identity}?mode=memory&cache=shared"
+        self.anchor = sqlite3.connect(self.uri, uri=True, check_same_thread=False)
+        initial_schema(self.anchor)
+        self.anchor.commit()
+
+    def close(self):
+        self.anchor.close()
+
+
 def connect(path):
+    if isinstance(path, SessionHistory):
+        db = sqlite3.connect(path.uri, uri=True)
+        db.row_factory = sqlite3.Row
+        return db
     path = Path(path).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path)
@@ -77,8 +102,9 @@ def connect(path):
                 copy = None
                 if path.stat().st_size or db.execute("SELECT 1 FROM sqlite_master").fetchone():
                     copy = backup(path, f"v{version}")
-                MIGRATIONS[version](db)
-                db.execute(f"PRAGMA user_version={version + 1}")
+                for migrate in MIGRATIONS[version:]:
+                    migrate(db)
+                db.execute(f"PRAGMA user_version={len(MIGRATIONS)}")
     except Exception as error:
         db.close()
         recovery = (f"关闭工作台，另存原库及其 -wal、-shm 文件，再将备份 {copy} 复制到 {path} 后重启。"

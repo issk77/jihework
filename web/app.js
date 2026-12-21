@@ -3,8 +3,7 @@
 const $ = (selector) => document.querySelector(selector);
 let labels, fields, definitions, activeLabels, activeDefinitions;
 const modes = {
-  excel: "Excel 业务方报表", simulation_base: "内置模拟报表 · 基线",
-  simulation_changed: "内置模拟报表 · 变更版", custom_base: "自选 Excel 基线",
+  excel: "Excel 业务方报表", custom_base: "自选 Excel 基线",
 };
 let imported = null;
 let report = null;
@@ -105,10 +104,7 @@ function cloudLabel() {
 
 function updateCloud(config) {
   cloudConfig = config;
-  const global = $("#global-model");
-  global.disabled = false;
-  global.querySelector("span").textContent = config ? "当前模型 · " + config.model : "设置全局模型";
-  global.title = $("#cloud-settings").title = cloudLabel();
+  $("#cloud-settings").title = cloudLabel();
   clearPreview();
   $("#model-option").hidden = !(config || serverModel);
   $("#model-target").textContent = config ? cloudLabel() : "使用启动时配置的模型";
@@ -123,7 +119,7 @@ function updateCloud(config) {
   syncAgentOptions();
 }
 
-$("#global-model").onclick = $("#cloud-settings").onclick = $("#whole-settings").onclick = openCloud;
+$("#cloud-settings").onclick = $("#whole-settings").onclick = openCloud;
 $("#cloud-profiles").onchange = () => fillCloud(selectedProfile() || defaultCloud);
 $("#cloud-vendor").onchange = () => {
   const preset = cloudPresets[$("#cloud-vendor").value];
@@ -217,7 +213,7 @@ function matchesReport(data, run) {
 
 function openExploration() {
   $("#whole-book").open = true;
-  highlight("#whole-book");
+  $("#whole-book").hidden = false;
   $("#whole-book").scrollIntoView({block: "start"});
   $("#whole-question").focus({preventScroll:true});
 }
@@ -304,7 +300,7 @@ $("#whole-send").onclick = async () => {
   const source = cloudLabel();
   clearPreview();
   const status = $("#whole-status");
-  const controls = ["#whole-preview", "#whole-question", "#add", "#whole-settings", "#cloud-settings", "#global-model", "#resume-open",
+  const controls = ["#whole-preview", "#whole-question", "#add", "#whole-settings", "#cloud-settings", "#resume-open",
     "#map-apply", "#run", "#agent-settings"].map($).filter(Boolean).concat([...document.querySelectorAll(".explore-more")]);
   controls.forEach(control => { control.disabled = true; });
   $("#whole-result").hidden = true;
@@ -500,10 +496,13 @@ function showInput(data, useModel) {
   imported = {...data, model: useModel, supportsMapping};
   clearPreview();
   $("#whole-book").hidden = Boolean(data.preview_digest);
-  $("#mode").options[0].textContent = data.preview_digest ? "业务方报表（已映射文件）" : "Excel 业务方报表";
+  $("#batch-results").replaceChildren();
+  $("#batch-note").hidden = !data.batch?.length;
+  if (data.batch?.length) $("#batch-note").textContent = "共 " + (data.batch.length+1) +
+    " 份文件，当前显示首份。使用相同口径逐份计算，后续文件独立识别映射并确认期间和隔离行。";
   explorationRun = null;
   $("#explore-source").hidden = true;
-  $("#whole-book").open = !canReconcile;
+  $("#whole-book").open = false;
   $("#whole-result").hidden = true;
   $("#whole-answer").textContent = $("#whole-source").textContent = "";
   $("#whole-question").value = $("#whole-question").defaultValue;
@@ -545,7 +544,7 @@ function showInput(data, useModel) {
       '<label class="check"><input type="checkbox" data-month value="' + esc(month) + '" checked>' + esc(month) + "</label>").join("") +
     '</div><label class="check"><input type="checkbox" id="period-ok">已确认所选月份，范围外的明细月份不参与重算</label>';
   $("#period-panel").onchange = event => { if (event.target.matches("[data-month]")) $("#period-ok").checked = false; };
-  $("#baseline-path").value = "";
+  renderBaselinePickers(data);
   syncBaseline();
   $("#rules-note").textContent = data.draft_warning || (data.saved?.length
     ? "已载入同一版文档确认过的口径。修改字段后可重新确认。"
@@ -805,7 +804,7 @@ function bindMapping(data) {
         preview_digest: imported.preview_digest, save_mapping: $("#save-plan").checked,
         ...(useModel && cloudConfig ? {cloud: cloudConfig} : {})});
       if (useModel && originalCloud !== cloudConfig) throw new Error("模型设置已变化，请重新导入。");
-      showInput(response, useModel);
+      showInput({...response, batch:imported.batch}, useModel);
       $("#sheet-mapping").open = true;
     } catch (problem) {
       error.textContent = problem.message;
@@ -836,294 +835,8 @@ function detail(label, sql) {
   return sql ? "<details><summary>" + esc(label) + "</summary><pre>" + esc(sql) + "</pre></details>" : "";
 }
 
-function causeGroups(metric, result) {
-  if (result.blocked) return [];
-  const groups = [];
-  const {rows, conflict, overrides} = result;
-  const numeric = rows.filter((row) => row.status === "数值偏差");
-  function add(kind, title, buckets, description, sql) {
-    groups.push({kind, title, buckets, description, sql});
-  }
-  for (const item of conflict) {
-    const {label: title, options} = fields[item.field];
-    const display = (value) => options?.[String(value)] || value;
-    add("已确认", title + "的规则不同", numeric.map((row) => row.bucket),
-      "已确认口径为「" + display(item.expected) + "」，模拟报表为「" + display(item.reported) + "」。" +
-      (numeric.length ? "" : "本次数据上没有数值差异。"), result.actual_sql);
-  }
-  const changes = Object.entries(overrides);
-  if (changes.length) {
-    add("已确认", "模拟报表直接改值", changes.map(([bucket]) => bucket),
-      changes.map(([bucket, change]) => bucket + "由 " + change.before + " 改为 " + change.after + "。").join(" "));
-  }
-  for (const item of result.hypotheses || []) {
-    if (item.matched?.length) {
-      add("可复现", item.title, item.matched,
-        "替换这一项规则后可得到相同报表值。业务方的实际取数逻辑待确认。", item.sql);
-    } else if (item.closer?.length) {
-      add("排查线索", item.title, item.closer,
-        "单独调整该规则后，" + item.tested + " 个可比异常中有 " + item.closer.length +
-        " 个差距缩小。仍有剩余差额，建议核对取数逻辑。", item.sql);
-    }
-  }
-  if (result.aliases?.links.length) {
-    const {links, sql} = result.aliases;
-    add("源表证据", "报表分组与标准品类不一致", [...new Set(links.map((link) => link.alias))],
-      links.map((link) => link.alias + " → " + link.standard + "（" + link.rows + " 行明细）").join("、") + "。", sql);
-  }
-  const explained = new Set(groups.filter((group) => group.kind !== "排查线索").flatMap((group) => group.buckets));
-  const residual = numeric.filter((row) => !explained.has(row.bucket));
-  if (residual.length) add("待定位", "尚未完整复现的数值偏差", residual.map((row) => row.bucket), definitions[metric].next_check);
-  const statuses = new Set(rows.map((row) => row.status).filter((status) => !["通过", "数值偏差"].includes(status)));
-  for (const status of statuses) {
-    const remaining = rows.filter((row) => row.status === status && !explained.has(row.bucket));
-    if (remaining.length) {
-      add("待定位", status, remaining.map((row) => row.bucket), remaining[0].reason || definitions[metric].next_check);
-    }
-  }
-  return groups;
-}
-
-function causeOverview(causes) {
-  return Object.entries(labels).filter(([metric]) => causes[metric].length).map(([metric, label]) =>
-    '<article class="cause-panel"><h4>' + esc(label) + "</h4>" + causes[metric].map((group, index) =>
-      '<details class="cause"><summary><span class="cause-kind" data-kind="' + esc(group.kind) + '">' + esc(group.kind) +
-      "</span><strong>" + esc(group.title) + '</strong><span class="cause-count">' +
-      (group.buckets.length ? group.buckets.length + " 组" : "规则") + "</span></summary>" +
-      '<div class="cause-body"><p>' + esc(group.description) + "</p>" +
-      (group.buckets.length
-        ? '<p class="cause-buckets">' + esc(group.buckets.join("、")) + "</p>" +
-          '<button type="button" data-cause="' + metric + ":" + index + '">筛查这 ' +
-            group.buckets.length + " 组</button>" : "") +
-      detail(group.kind === "源表证据" ? "定位 SQL" : "查看 SQL", group.sql) +
-      "</div></details>").join("") + "</article>").join("");
-}
-
-function auditRows(result) {
-  const magnitude = (row) => row.difference == null ? -1 : Math.abs(row.difference);
-  return Object.entries(labels).flatMap(([metric]) => (result.metrics[metric]?.rows || [])
-    .map((row) => ({...row, metric, severity: row.severity ??
-      (row.status === "通过" ? "正常" : row.status === "数值偏差" ? "重要" : "阻断")})))
-    .sort((a, b) => magnitude(b) - magnitude(a));
-}
-
-function drilldownRow(row, index) {
-  if (!row.drilldown) return "";
-  return '<tr class="drill-row"><td colspan="9"><details class="drilldown" data-drill="' + index +
-    '"><summary>' + esc(row.drilldown.measure) + ' · ' + row.drilldown.items.length + ' 条明细</summary></details></td></tr>';
-}
-
-function drilldownContents(row) {
-  const detail = row.drilldown;
-  if (!detail) return "";
-  const label = row.metric === "conversion" ? "会话 ID" : "订单 ID";
-  const entries = detail.items.map((item) => cells([item.id,
-    item.value.toLocaleString("zh-CN", {maximumFractionDigits: row.metric === "conversion" ? 10 : 6})]));
-  return "<p>" + esc(detail.note) + "</p>" +
-    (entries.length ? table([label, detail.measure + "（按绝对值降序）"], entries) : "");
-}
-
-function previousJudgment(row) {
-  const old = row.previous_judgment;
-  return old ? "上次 #" + old.run_id + " · " + old.verdict + " " + old.note + "（仅供参考）" : "";
-}
-
-function judgmentCell(row, index, editable) {
-  const value = row.judgment?.verdict;
-  return '<td class="judgment">' + (editable
-    ? '<button type="button" data-judge="' + index + '">' + (value ? badge(value) : "标注") + "</button>"
-    : (value ? badge(value) : "—")) + "<small>" + esc(row.judgment?.note) + "</small><small>" +
-    esc(previousJudgment(row)) + "</small></td>";
-}
-
-function detailTable(rows, showDetails = true, offset = 0, order = "descending") {
-  if (!rows.length) return "<p>没有符合条件的分组。</p>";
-  return table(["指标", "分组", "报表值", "重算值", "偏差", "状态", "级别", "报表单元格", "人工判定"], rows.map((row, index) => {
-    const number = (value) => value !== null && value !== "" && Number.isFinite(+value)
-      ? Number(value).toLocaleString("zh-CN", {minimumFractionDigits: definitions[row.metric].precision, maximumFractionDigits: definitions[row.metric].precision})
-      : value ?? "—";
-    return '<tr><td>' + esc(labels[row.metric]) + (definitions[row.metric].unit ? "（" + esc(row.metric === "conversion" && definitions[row.metric].unit === "%" ? "小数" : definitions[row.metric].unit) + "）" : "") + "</td><td>" + esc(row.bucket) + "</td>" +
-      [row.reported, row.expected, row.difference].map((value, col) => '<td class="number">' + (col === 2 && value > 0 ? "+" : "") + esc(number(value)) + "</td>").join("") +
-      '<td class="' + (row.status === "通过" ? "fine" : "issue") + '">' + badge(row.status) +
-      "</td><td>" + badge(row.severity) + "</td><td>" + esc(row.cells.join("、") || "—") + "</td>" +
-      judgmentCell(row, index+offset, showDetails) + "</tr>" +
-      (row.unit_warning ? '<tr><td colspan="9" class="issue">' + esc(row.unit_warning) + "</td></tr>" : "") +
-      (showDetails ? drilldownRow(row, index+offset) : "");
-  })).replace('<th scope="col">偏差</th>', showDetails ?
-    '<th scope="col" aria-sort="' + order + '"><button type="button" class="sort-delta" title="按差额绝对值排序">偏差 ' +
-      (order === "descending" ? "↓" : "↑") + '</button></th>' : '<th scope="col">偏差</th>');
-}
-
-function renderMetricEvidence(metric, result) {
-  const spec = definitions[metric];
-  const version = spec.legacy ? "旧版记录未保存完整指标配置，名称和格式按可用信息还原。" :
-    spec.version ? "口径版本 " + spec.version.slice(0,12) + " · 绝对容差 " + spec.tolerance.absolute +
-      " · 相对容差 " + spec.tolerance.relative + " · 重要性阈值 " + spec.materiality : "";
-  return '<article class="evidence-item"><h4>' + esc(labels[metric]) + "</h4>" +
-    (version ? "<small>" + esc(version) + "</small>" : "") +
-    (result.blocked ? '<p class="issue">' + esc(result.blocked) + "</p>" : "") +
-    documentProof(result.evidence) + detail("校验 SQL", result.sql) +
-    detail("模拟报表 SQL", result.actual_sql) + "</article>";
-}
-
-function bindFilters(rows, causes) {
-  const metric = $("#filter-metric");
-  const status = $("#filter-status");
-  const severity = $("#filter-severity");
-  const search = $("#filter-search");
-  let selectedCause = null;
-  let visible = [], page = 0, order = "descending";
-  const body = $("#audit-rows");
-  function draw() {
-    const start = page * PAGE;
-    body.innerHTML = detailTable(visible.slice(start,start+PAGE), true, start, order) + pager(page,visible.length);
-  }
-  body.addEventListener("toggle", event => {
-    const el = event.target;
-    if (!el.matches(".drilldown[open]") || el.children.length > 1) return;
-    el.insertAdjacentHTML("beforeend",drilldownContents(visible[Number(el.dataset.drill)]));
-  },true);
-  function reset() { page = 0; refresh(); }
-  let exporting = false;
-  const exportButton = $("#export-excel");
-  $("#audit-rows").addEventListener("click", (event) => {
-    if (event.target.closest(".sort-delta")) {
-      order = order === "descending" ? "ascending" : "descending";
-      reset();
-      body.querySelector(".sort-delta").focus({preventScroll:true});
-      return;
-    }
-    const next = event.target.closest("[data-page]");
-    if (next && !next.closest(".drilldown")) {
-      page = Number(next.dataset.page);
-      draw();
-      $("#audit-detail-heading").focus({preventScroll:true});
-      $("#audit-detail-heading").scrollIntoView({block:"start"});
-      return;
-    }
-    const button = event.target.closest("[data-judge]");
-    if (!button) return;
-    const row = visible[Number(button.dataset.judge)];
-    const run = report, dialog = $("#verdict-dialog");
-    $("#verdict-title").textContent = labels[row.metric] + " · " + row.bucket;
-    $("#verdict-previous").textContent = previousJudgment(row);
-    $("#verdict-choice").value = row.judgment?.verdict || "";
-    $("#verdict-note").value = row.judgment?.note || "";
-    $("#verdict-error").textContent = "";
-    $("#verdict-cancel").onclick = () => dialog.close();
-    $("#verdict-form").onsubmit = async (submit) => {
-      submit.preventDefault();
-      const save = submit.target.querySelector('[type="submit"]');
-      save.disabled = true;
-      try {
-        const saved = await api("/api/verdict", {run_id: run.id, metric: row.metric, bucket: row.bucket,
-          verdict: $("#verdict-choice").value, note: $("#verdict-note").value});
-        const original = run.metrics[row.metric].rows.find(item => item.bucket === row.bucket);
-        original.judgment = row.judgment = saved;
-        if (saved.verdict === "已修复") {
-          original.retest = row.retest = {original:run.id, run_id:null, status:"待复验"};
-        } else if (row.retest?.original === run.id) {
-          delete original.retest;
-          delete row.retest;
-        }
-        dialog.close();
-        if (run === report) {
-          const scroll = body.querySelector(".table-scroll")?.scrollTop || 0;
-          refresh();
-          updateSummary(rows,causes,run);
-          if ($("#todo-view")) $("#todo-view").innerHTML = todoView(run,rows);
-          const current = body.querySelector(".table-scroll");
-          if (current) current.scrollTop = scroll;
-          body.querySelector('[data-judge="' + button.dataset.judge + '"]')?.focus({preventScroll:true});
-        }
-      } catch (error) {
-        $("#verdict-error").textContent = error.message;
-      } finally {
-        save.disabled = false;
-      }
-    };
-    dialog.showModal();
-  });
-  function refresh() {
-    const term = search.value.trim().toLowerCase();
-    const matches = rows.filter((row) =>
-      (!metric.value || row.metric === metric.value) &&
-      (!severity.value || row.severity === severity.value) &&
-      (!status.value || (status.value === "issues" ? row.status !== "通过" : row.status === status.value)) &&
-      (!term || [row.bucket, ...row.cells].some((value) => value.toLowerCase().includes(term))) &&
-      (!selectedCause || (selectedCause.buckets.has(row.bucket) && row.metric === selectedCause.metric)));
-    $("#filter-count").textContent = "显示 " + matches.length + " / " + rows.length + " 组";
-    $("#active-cause").textContent = selectedCause ? "原因筛选 · " + selectedCause.title : "";
-    visible = order === "ascending" ? matches.sort((a,b) =>
-      (a.difference == null ? Infinity : Math.abs(a.difference)) - (b.difference == null ? Infinity : Math.abs(b.difference))) : matches;
-    draw();
-    exportButton.disabled = exporting || visible.length === 0;
-  }
-  $("#todo-view")?.addEventListener("click", event => {
-    const button = event.target.closest("[data-todo]");
-    if (!button) return;
-    const row = rows[Number(button.dataset.todo)];
-    metric.value = row.metric;
-    status.value = severity.value = search.value = "";
-    selectedCause = {metric:row.metric, buckets:new Set([row.bucket]), title:"待办定位 · " + row.bucket};
-    reset();
-    $("#audit-detail-heading").focus();
-  });
-  metric.addEventListener("change", () => { selectedCause = null; reset(); });
-  status.addEventListener("change", reset);
-  severity.addEventListener("change", () => {
-    if (severity.value === "正常" && status.value === "issues") status.value = "";
-    reset();
-  });
-  search.addEventListener("input", reset);
-  $("#clear-filters").addEventListener("click", () => {
-    metric.value = "";
-    status.value = "";
-    severity.value = "";
-    search.value = "";
-    selectedCause = null;
-    reset();
-  });
-  $("#results").querySelectorAll("[data-cause]").forEach((button) => {
-    button.addEventListener("click", () => {
-      const [key, index] = button.dataset.cause.split(":");
-      const group = causes[key][Number(index)];
-      selectedCause = {metric: key, title: group.title, buckets: new Set(group.buckets)};
-      metric.value = key;
-      severity.value = "";
-      search.value = "";
-      status.value = "";
-      reset();
-      $("#audit-detail-heading").focus();
-    });
-  });
-  exportButton.addEventListener("click", async () => {
-    const id = report.id;
-    const selection = visible.map((row) => [row.metric, row.bucket]);
-    const message = $("#export-status");
-    exporting = true;
-    exportButton.disabled = true;
-    message.textContent = "";
-    try {
-      const response = await fetch("/api/export", {method: "POST", headers: {"Content-Type": "application/json"},
-        body: JSON.stringify({run_id: id, selection})});
-      if (!response.ok) throw new Error((await response.json()).error);
-      downloadBlob(await response.blob(), "稽核筛查结果-" + id + ".xlsx");
-      message.textContent = "已导出 " + selection.length + " 组";
-    } catch (error) {
-      message.textContent = error.message;
-    } finally {
-      exporting = false;
-      exportButton.disabled = visible.length === 0;
-    }
-  });
-  refresh();
-  body.printRows = () => { body.innerHTML = detailTable(rows, false); };
-  body.restoreRows = draw;
-}
-
 function agentPanel() {
-  return '<details class="report-extra" id="agent-panel" open>' +
+  return '<details class="report-extra" id="agent-panel">' +
     '<summary>AI 偏差诊断</summary><div id="agent-controls" class="agent-actions">' +
     '<div id="cloud-config" class="cloud-config"><strong id="agent-target"></strong>' +
     '<button type="button" id="agent-settings">设置全局模型</button></div>' +
@@ -1165,6 +878,7 @@ function bindAgent(id) {
   function render(state) {
     if (report?.id !== id || !output.isConnected) return;
     clearTimeout(agentPoll);
+    $("#accepted-review").innerHTML = acceptedReview(state);
     provider.disabled = state.status === "running";
     syncAgentOptions();
     start.textContent = provider.disabled ? "诊断中…" : state.status === "done" ? "重新诊断" : "开始诊断";
@@ -1271,48 +985,6 @@ function bindAgent(id) {
   refresh();
 }
 
-function reviewOverview(result, rows) {
-  const checks = result.checks || [];
-  const changes = result.rule_changes || [];
-  const chosen = Object.keys(labels).filter((metric) => result.rules[metric]);
-  const docs = chosen.flatMap((key) => Object.entries(result.metrics[key].document_fields || {})
-    .map(([field, item]) => {
-      const value = result.rules[key][field];
-      return cells([labels[key], fields[field].label, item.state,
-        Array.isArray(value) ? value.join("、") : fields[field].options?.[String(value)] ?? value,
-        item.cell ? item.cell + " · " + item.quote : (item.has_document ? "文档未明确" : "缺少本指标原文") +
-          (item.matches_default ? "，当前与本地默认值一致" : "，请核实本次取值")]);
-    }));
-  const missing = chosen.flatMap((key) => Object.entries(result.metrics[key].document_fields || {})
-    .filter(([, item]) => item.state === "未识别").map(([field]) => labels[key] + " · " + fields[field].label));
-  const overview = chosen.map((metric) => {
-    const groups = rows.filter((row) => row.metric === metric);
-    const failures = groups.filter((row) => row.status !== "通过");
-    const value = failures.find((row) => row.difference != null);
-    const code = result.metrics[metric].sql_checks?.business;
-    const codeResult = code?.error ? "未完成" : !code ? "未提供" :
-      code.rule.different ? "与口径有差异" : code.report.different ? "与报表有差异" : "结果一致";
-    return cells([labels[metric], groups.length ? failures.length + " / " + groups.length : "未完成",
-      value ? value.bucket + " · " + value.difference : "—", codeResult +
-        (code?.fingerprint ? " · 指纹 " + code.fingerprint + "（原文仅存本机）" : "")]);
-  });
-  const examples = chosen.flatMap((key) => (result.metrics[key].sql_checks?.business?.examples || [])
-    .map((sample) => cells([labels[key], sample.bucket, sample.reported, sample.sql, sample.expected,
-      sample.rule_check, sample.report_check])));
-  return '<section class="report-section overview"><h3>指标核对</h3>' +
-    table(["指标", "异常 / 全部分组", "最大偏差所在组 · 差额", "业务 SQL"], overview) +
-    (docs.length ? "<details><summary>文档核对 · 未识别 " + missing.length + " 项</summary>" +
-      table(["指标", "字段", "状态", "本次取值", "原文依据或待核实项"], docs) + "</details>" +
-      (missing.length ? '<p class="mapping-note">未识别字段　' + esc(missing.join("、")) + "</p>" : "") : "") +
-    (checks.length ? '<div class="check-list">' + checks.map((c) => '<p><strong>' +
-      esc(labels[c.metric]) + " · " + esc(c.category) + "</strong>" + esc(c.message) + "</p>").join("") + "</div>" : "") +
-    (examples.length ? '<details><summary>查看业务 SQL 差异样例（每项最多 20 组）</summary>' +
-      table(["指标", "分组", "报表", "业务 SQL", "确认口径重算", "SQL 对口径", "SQL 对报表"], examples) + "</details>" : "") +
-    (changes.length ? '<h3>口径变更 · ' + changes.length + ' 项</h3>' +
-      table(["指标", "上次运行", "变更前 → 变更后"], changes.map((c) =>
-        cells([labels[c.metric], "#" + c.baseline_id, c.description]))) : "") + "</section>";
-}
-
 function issueTable(items, choosing = false, sample = false) {
   const headers = ["级别", "工作表", "单元格", "字段", "原值", "问题", "建议动作", choosing ? "选择隔离" : "已隔离"];
   if (sample) headers.pop();
@@ -1325,17 +997,26 @@ function issueTable(items, choosing = false, sample = false) {
   }));
 }
 
-async function confirmIssues(payload) {
+async function confirmIssues(payload, consent = {}) {
   const {path, mapping, document: note, version, mode, rules, months, confirmed_fields, strict_evidence} = payload;
-  const {issues,groups,total} = await api("/api/issues", {preview_digest:payload.preview_digest, state_mapping:payload.state_mapping, gmv_unit:payload.gmv_unit, item_policy:payload.item_policy, path, mapping, document: note, version, mode, rules, months, confirmed_fields, strict_evidence});
+  const {issues,group_rows,group_row_ids,total,baseline_cached} = await api("/api/issues", {baseline_profile_id:payload.baseline_profile_id, timing:payload.timing, preview_digest:payload.preview_digest, state_mapping:payload.state_mapping, gmv_unit:payload.gmv_unit, item_policy:payload.item_policy, path, mapping, document: note, version, mode, rules, months, confirmed_fields, strict_evidence});
+  if (payload.baseline_profile_id) {
+    payload.baseline_cache_only = baseline_cached;
+    if (!baseline_cached && !consent.approved) {
+      if (!confirm("将使用 " + cloudLabel() + " 检查尚未缓存的指标口径，每份文件调用一次。发送字段结构、口径、期间、行数、指纹及适用的分类规则或自定义 SQL。明细留在本机，调用可能计费。继续？")) return false;
+      consent.approved = true;
+    }
+    $("#run").textContent = baseline_cached ? "沿用检查结果，本机校验中…" : "检查口径可复现性中…";
+  }
   if (!issues.length) return true;
-  const dialog = $("#issue-dialog"), selected = new Set();
-  const names = Object.keys(groups);
+  const dialog = $("#issue-dialog"), selected = new Set(), rowCounts = new Map();
+  dialog.querySelector("h2").textContent = "核对行级问题 · " + payload.path.split(/[\\/]/).pop();
+  const names = Object.keys(group_rows);
   $("#issue-options").innerHTML = names.map((key, j) =>
     '<label class="check"><input type="checkbox" data-group="' + j + '">' +
-    esc(key) + "（" + groups[key] + " 行）</label>").join("");
-  $("#issue-table").innerHTML = (total > issues.length ? "<p>共 " + total + " 项，展示前 " + issues.length +
-    " 项。整类隔离影响所有同类问题。</p>" : "") + issueTable(issues, true);
+    esc(key) + "（" + group_rows[key] + " 行）</label>").join("");
+  $("#issue-table").innerHTML = (total > issues.length ? "<p>共 " + total + " 项，仅展示前 " + issues.length +
+    " 项，逐行勾选仅限表内。整类隔离覆盖该条件的全部行。查看完整清单，请先不隔离运行一次，再导出筛查 Excel 查看「行级问题」页。</p>" : "") + issueTable(issues, true);
   const button = $("#isolate");
   button.disabled = true;
   button.textContent = "隔离所选行并继续";
@@ -1344,10 +1025,14 @@ async function confirmIssues(payload) {
     const key = i ? i.condition + " · " + i.cell : names[target.dataset.group];
     if (target.checked) selected.add(key);
     else selected.delete(key);
-    const count = new Set(issues.filter(r => selected.has(r.condition) || selected.has(r.condition + " · " + r.cell))
-      .map(r => r.sheet + "!" + r.row)).size;
-    button.disabled = !count;
-    button.textContent = total > issues.length ? "隔离所选行或整类并继续" : "隔离 " + count + " 行并继续";
+    // Update only the toggled rows. Another checked condition may still cover the same row.
+    for (const id of i ? [i.row_id] : group_row_ids[key]) {
+      const count = (rowCounts.get(id) || 0) + (target.checked ? 1 : -1);
+      if (count) rowCounts.set(id, count);
+      else rowCounts.delete(id);
+    }
+    button.disabled = !rowCounts.size;
+    button.textContent = "隔离 " + rowCounts.size + " 行并继续";
   };
   dialog.returnValue = "stop";
   const action = await new Promise(resolve => {
@@ -1365,267 +1050,45 @@ async function confirmIssues(payload) {
   return action === "keep" || action === "isolate";
 }
 
-function issueSummary(result) {
+function issueSummary(result, total) {
   if (!result.issues?.length) return "";
+  const visible = result.issues.slice(0, 200);
   const s = result.isolation;
   const notice = s.count ? '<p class="issue isolation-notice">已隔离 ' + s.count +
     " 行，结果仅代表保留行。条件为" + esc(s.conditions.join("、")) + "。影响字段为" +
     esc(s.fields.join("、")) + "。</p>" : "";
-  return notice + '<details class="report-extra"><summary>行级问题 · ' + result.issues.length +
-    " 项" + (s.count ? "" : " · 未隔离") + "</summary>" + (result.issues.length > 200 ? "<p>仅展示前 200 项，完整清单见筛查 Excel。</p>" : "") + issueTable(result.issues.slice(0,200)) + "</details>";
+  return notice + '<details class="report-extra"><summary>行级问题 · ' + total +
+    " 项" + (s.count ? "" : " · 未隔离") + "</summary>" + (total > visible.length ? "<p>仅展示前 200 项，完整清单见筛查 Excel。</p>" : "") + issueTable(visible) + "</details>";
 }
 
 function baselineSummary(info, names) {
   if (!info) return "";
   return "<p>" + esc(info.source) + " · " + esc(info.months?.join("、") || "期间不可验证") + "</p>" +
     (info.version_note ? "<p>" + esc(info.version_note) + "</p>" : "") +
-    table(["指标", "基线口径版本", "覆盖分组数", "不可比原因"], Object.entries(info.metrics).map(([key, meta]) =>
-      cells([names[key], meta.version?.slice(0,12), meta.coverage, meta.reason || "—"])));
-}
-
-function runContext(result) {
-  const p = result.period, gaps = result.gaps || [];
-  const times = result.timing || {};
-  const groupRows = Object.entries(result.group_baselines || {}).flatMap(([metric, groups]) =>
-    Object.entries(groups).map(([bucket, item]) => cells([labels[metric], bucket, item.source, item.version?.slice(0,12),
-      item.reported, item.reason || "可比"])));
-  const trials = Object.entries(result.metrics).flatMap(([metric, m]) => (m.trials || []).map(t =>
-    cells([labels[metric], t.title, t.skipped ? "未试算" : t.state, t.matched.join("、") || "—",
-      t.regressions?.length, Object.entries(t.residuals || {}).map(([b,n])=>b + " " + (n ?? "缺组")).join("、"),
-      t.skipped || Object.entries(t.reductions).map(([bucket,n]) => bucket + " " + n).join("、") || "无可比差额"])));
-  const state = result.state_mapping;
-  return (result.unverifiable || []).map(g=>'<p class="issue">无法复验 · <a href="#run-' + g.original + '">原报告 #' +
-    g.original + "</a> · " + esc(labels[g.metric] + " · " + g.bucket + " · " + g.reason) + "</p>").join("") +
-    Object.entries(result.formats || {}).map(([k,opts])=>"<p>" + esc(k + " 表 · " +
-      [opts.decimal==="comma"?"逗号小数":opts.decimal?"点号小数":"",opts.date_order==="mdy"?"月日年":opts.date_order?"日月年":""].filter(Boolean).join(" · ")) + "</p>").join("") +
-    (state?.mapping ? '<details class="report-extra"><summary>订单状态映射 · ' + esc(state.version.slice(0,12)) + "</summary>" +
-      table(["原值","规范值"],Object.entries(state.mapping).map(cells)) +
-      table(["映射前","行数"],Object.entries(state.before).map(cells)) +
-      table(["映射后","行数"],Object.entries(state.after).map(cells)) + "</details>" : "") +
-    Object.entries(p?.metrics || {}).map(([k,v])=>"<p>" + esc(labels[k] + " · " + v.field + " · 明细月份 " + v.detail.join("、")) + "</p>").join("") +
-    (p ? "<p>" + esc(p.source) + " · 排除明细月份 " + esc(p.excluded?.join("、") || "无") +
-      " · 排除报表月份 " + esc(p.excluded_report?.join("、") || "无") + "</p>" : "") +
-    (gaps.length ? '<p class="issue evidence-notice">本次有 ' + gaps.length + " 项口径无文档依据，" +
-      (result.strict_evidence ? "相关指标已阻断。" : "已逐项确认。通过仅代表与本次确认的口径一致。") + "</p>" +
-      table(["指标", "字段", "本次取值", "来源", "文档状态"], gaps.map(g =>
-        cells([labels[g.metric], g.label, fields[g.field]?.options?.[String(g.value)] ?? (Array.isArray(g.value) ? g.value.join("、") : g.value), g.source, g.state]))) : "") +
-    '<details class="report-extra"><summary>单位与业务时点</summary>' +
-    table(["指标","单位","依据"], Object.values(definitions).map(d=>cells([d.label,d.unit,d.unit_source]))) +
-    table(["数据快照","退款截止","状态时点","时区"], [cells([times.snapshot,times.refund,times.status,times.timezone])]) +
-    '</details><details class="report-extra"' + (result.baseline_info || result.uncompared.length ? " open" : "") +
-    '><summary>逐组基线与可比性</summary>' + baselineSummary(result.baseline_info, labels) +
-    table(["指标","分组","来源","基线版本","基线报表值","可比性"], groupRows) + "</details>" +
-    (trials.length ? '<details class="report-extra"><summary>候选试算 · 每个指标至多 12 条</summary>' +
-      "<p>可复现仅指命中分组的数值一致，实际取数逻辑待核实。差额缩小量为负表示差距扩大。</p>" +
-      table(["指标","候选","证据","命中分组","原通过组转差数","剩余差额","各组绝对差额缩小量或未试算原因"], trials) + "</details>" : "");
-}
-
-function conclusionCard(result, rows) {
-  const c = result.conclusion;
-  if (!c) return "";
-  const list = lines => lines.map(line => "<p>" + esc(line) + "</p>").join("");
-  return '<section class="report-section" id="audit-conclusion"><h3>稽核结论</h3><strong>' + esc(c.summary) +
-    "</strong>" + list([c.period, c.scope, ...c.blocked, ...c.policies]) +
-    (c.top.length ? '<p class="mapping-note">' + esc(c.ranking) + "</p>" +
-      table(["指标", "分组", "差额", "归因状态", "依据"], c.top.map(cells)) : "") +
-    "<p><strong>建议动作　</strong>" + esc(c.action) + "</p><p><strong>复验条件　</strong>" + esc(c.retest) +
-    '</p><div id="todo-view">' + todoView(result,rows) + "</div></section>";
-}
-
-function todoView(result,rows) {
-  const link = id => '<a target="_blank" rel="noopener" href="' + location.origin + '/#run-' + Number(id) + '">报告 #' + Number(id) + "</a>";
-  const priority = ["阻断","重要","提示","正常"];
-  const pending = [], closed = [];
-  for (const [key,label] of Object.entries(labels)) {
-    const m = result.metrics[key];
-    if (m && !m.rows?.length) pending.push(cells(["阻断",label,"—",m.blocked || "无可比分组","—","—"])
-      .replace("</tr>", "<td>" + link(result.id) + "</td></tr>"));
-  }
-  const ordered = rows.map((r,i) => [r,i]).filter(([r]) => r.status !== "通过" || r.retest)
-    .sort(([a],[b]) => priority.indexOf(a.severity)-priority.indexOf(b.severity));
-  for (const [r,i] of ordered) {
-    const v = r.judgment || r.previous_judgment, t = r.retest;
-    const ids = new Set([t?.original || v?.run_id || result.id, t?.run_id || result.id]);
-    const decision = v ? (r.judgment ? "" : "前次 · ") + v.verdict + " " + v.note : "待标注";
-    const done = t?.status === "已复验" || (!t && r.judgment?.verdict === "误报");
-    (done ? closed : pending).push(cells([r.severity,labels[r.metric],r.bucket,r.status,decision,t?.status || "—"])
-      .replace("</tr>", "<td>" + [...ids].map(link).join(" · ") +
-        ' <button type="button" data-todo="' + i + '">定位</button></td></tr>'));
-  }
-  const header = ["级别","指标","分组","状态","人工判断","复验","关联报告"];
-  return '<details class="report-extra"' + (pending.length ? " open" : "") + "><summary>待处理异常 · " + pending.length +
-    "</summary>" + (pending.length ? table(header,pending) : "<p>暂无待处理异常。</p>") + "</details>" +
-    (closed.length ? '<details class="report-extra" open><summary>已复验或标记误报 · ' + closed.length +
-      "</summary>" + table(header,closed) + "</details>" : "");
-}
-
-function showReport(result, initial = false) {
-  report = result;
-  // A historical definition must never appear in the active import/approval form.
-  const snapshot = result.metric_snapshot || Object.values(activeDefinitions);
-  definitions = Object.fromEntries(snapshot.map(item => [item.key, item]));
-  labels = Object.fromEntries(snapshot.map(item => [item.key, item.label]));
-  const root = $("#results");
-  const metrics = Object.values(result.metrics);
-  const rows = auditRows(result);
-  const causes = Object.fromEntries(Object.keys(labels).map((metric) => [metric, result.metrics[metric] ? causeGroups(metric, result.metrics[metric]) : []]));
-  const important = rows.filter((row) => row.severity === "重要").length;
-  const notices = rows.filter((row) => row.severity === "提示").length;
-  const conflicts = metrics.reduce((sum, value) => sum + (value.conflict?.length || 0) +
-    (value.document_issues || []).filter((item) => item.field && (item.value != null || item.state === "文档冲突")).length +
-    Object.values(value.sql_checks || {}).filter((item) => item.rule?.different).length, 0);
-  const issues = metrics.flatMap((value) => value.rows || []).filter((row) => !["通过", "数值偏差"].includes(row.status)).length;
-  const partial = result.uncompared.length > 0;
-  const driftCount = !result.baseline && !result.baseline_info && !result.drift.length ? "无可比基线" :
-    partial && !result.drift.length ? "未完全比较" : result.drift.length;
-  const stats = {important, notices, issues};
-  const baseline = result.baseline_info?.source || (result.baseline ? "基线 #" + (result.baseline_ids || [result.baseline]).join("、#") +
-    (result.baseline_name ? " · " + result.baseline_name : "") :
-    result.mode === "custom_base" ? "作为自选基线保存" : "无可比基线");
-  const drift = result.drift.length
-    ? table(["指标", "分组或变更", "基线编号", "基线状态或指纹", "当前状态或指纹", "基线重算值", "当前重算值", "基线报表值", "当前报表值", "基线差值", "当前差值"],
-      result.drift.map((row) => cells([labels[row.metric], row.bucket, row.baseline_id ?? result.baseline,
-        row.before, row.after, row.before_expected, row.after_expected,
-        row.before_reported, row.after_reported, row.before_delta, row.after_delta])))
-    : "<p>" + (!result.baseline && !result.baseline_info ? "找到可比的历史运行后将显示漂移。" :
-      partial ? "部分结果缺少可比基线，已比较的分组没有变化。" : "可对比的校验结果没有变化。") + "</p>";
-  const skipped = partial ? '<p class="mapping-note">未进入漂移比较 · ' +
-    esc(result.uncompared.map((metric) => {
-      const groups = result.uncompared_groups?.[metric];
-      return labels[metric] + (groups?.length ? "（" + groups.length + " 组）" : "");
-    }).join("、")) + "</p>" : "";
-  const risks = result.risks.map((risk) => "<article><p><strong>" + esc(risk.title) + "</strong> · " +
-    esc(risk.count) + " 处</p>" + detail("定位 SQL", risk.sql) + "</article>").join("");
-  const statuses = [...new Set(rows.map((row) => row.status))];
-  const statusOption = (value, text, selected = false) =>
-    '<option value="' + esc(value) + '"' + (selected ? " selected" : "") + ">" + esc(text) + "</option>";
-  const filters = '<div id="audit-filters" class="audit-filters"><label>指标<select id="filter-metric">' +
-    statusOption("", "全部指标") + Object.entries(labels).map(([metric, label]) => statusOption(metric, label)).join("") +
-    '</select></label><label>状态<select id="filter-status">' + statusOption("", "全部状态") +
-    statusOption("issues", "仅异常", important + notices + issues > 0) +
-    statuses.map((status) => statusOption(status, status)).join("") +
-    '</select></label><label>级别<select id="filter-severity">' + statusOption("", "全部级别") +
-    ["阻断", "重要", "提示", "正常"].map((level) => statusOption(level, level)).join("") +
-    '</select></label><label>查找分组<input type="search" id="filter-search" placeholder="月份、品类或单元格"></label>' +
-    '<button id="clear-filters" type="button">重置</button></div>';
-  root.innerHTML = '<div class="section-title report-header"><div><h2>' + (initial ? "最近一次稽核" : "稽核报告") + " · " + esc(result.months?.join("、") || "期间未记录") + '</h2><p>#'  + result.id + " · " +
-    esc(result.mode === "excel" && result.dataset ? "业务方报表（已映射文件）" : modes[result.mode]) + " · " + esc(result.engine) + " · " + esc(baseline) + "</p><p>" +
-    esc(result.name) + " · " + esc(localTime(result.created)) + "</p></div>" +
-    '<div class="report-actions"><button type="button" id="export-computed">导出本次重算基线</button><button type="button" id="freeze">冻结为基线快照</button><a class="md-export" href="/api/markdown/' + result.id +
-    '" download>导出 Markdown</a><button type="button" id="download">导出 HTML</button></div></div>' + conclusionCard(result,rows) + issueSummary(result) + qualityPanel(result.quality) + runContext(result) + dashboard(rows, causes, result, stats) + skipped + reviewOverview(result, rows) +
-    '<details class="report-extra"' + (result.drift.length ? " open" : "") + '><summary>漂移记录 · ' + driftCount +
-    (typeof driftCount === "number" ? " 条" : "") + "</summary>" + drift +
-    '</details><details class="report-extra"' + (result.risks.length ? " open" : "") + '><summary>源表风险 · ' + result.risks.length +
-    " 类</summary>" + (risks || "<p>已启用的源表风险检查未命中。</p>") + '</details>' +
-    '<section class="report-section" id="evidence-section"><h3>原因与排查线索</h3><div id="cause-overview" class="cause-overview">' +
-    (causeOverview(causes) || (rows.length ? "<p>已产出的分组没有发现数值偏差。请另行核对文档与代码检查项。</p>" :
-      '<p class="issue">没有产出可对账的分组，请先处理未完成的指标。</p>')) +
-    '</div></section><section class="report-section"><div class="report-detail-title">' +
-    '<h3 id="audit-detail-heading" tabindex="-1">对账明细</h3><button type="button" id="export-excel">导出筛查 Excel</button></div>' +
-    (rows.some((row) => row.drilldown) ? '<p class="mapping-note">展开查看明细。试算仅反映候选规则的影响。筛查 Excel 包含所选组的明细 ID，HTML 仅保留分组。</p>' : "") +
-    (metrics.some((item) => item.drilldown_limited) ? '<p class="issue">下钻已达运行上限，部分分组未附明细。</p>' : "") +
-    filters + '<div class="filter-meta" aria-live="polite"><span id="filter-count"></span><strong id="active-cause"></strong></div>' +
-    '<p id="export-status" class="export-status" role="status"></p><div id="audit-rows"></div></section>' + agentPanel() +
-    '<details class="report-extra" open><summary>校验 SQL 与口径原文 · ' + Object.keys(result.rules).length + ' 项</summary>' +
-    Object.keys(labels).filter(metric => result.rules[metric] && result.metrics[metric]).map((metric) => renderMetricEvidence(metric, result.metrics[metric])).join("") + "</details>" +
-    promptDetails(result.prompt);
-  root.hidden = false;
-  workspaceState(true);
-  const overview = root.querySelector(".overview");
-  const evidence = $("#evidence-section");
-  const pair = document.createElement("div");
-  pair.className = "dashboard-grid supporting";
-  overview.before(pair);
-  pair.append(overview, evidence);
-  const checkCount = document.createElement("small");
-  checkCount.textContent = " · " + conflicts + " 项口径与代码差异";
-  overview.querySelector("h3").append(checkCount);
-  if ($("#trend-key")) $("#trend-key").onchange = event => {
-    const item = summarise(rows,causes,result).items.find(m => m.key === event.target.value);
-    $("#trend-chart").innerHTML = trend(item);
-  };
-  bindFilters(rows, causes);
-  bindAgent(result.id);
-  $("#export-computed").onclick = async e => {
-    if (!confirm("将按报告 #" + result.id + " 已有的重算结果导出。该文件不能作为独立第三方证据。")) return;
-    const button = e.currentTarget;
-    button.disabled = true;
-    try {
-      const out = await api("/api/baselines/export", {run_id:result.id});
-      $("#baseline-type").value = "external";
-      await syncBaseline();
-      $("#baseline-path").value = out.path;
-      window.prompt("已导出本次重算基线，可复制文件路径。", out.path);
-    } catch (err) { window.alert(err.message); }
-    finally { button.disabled = false; }
-  };
-  $("#freeze").onclick = () => openFreeze(result);
-  $("#download").addEventListener("click", downloadReport);
-  if (!initial) root.scrollIntoView({block: "start"});
-}
-
-async function downloadReport() {
-  const opened = report;
-  const content = $("#results").cloneNode(true);
-  restoreTables(content);
-  const cssRequest = fetch("/style.css");
-  content.querySelector(".report-actions").remove();
-  const choice = content.querySelector("#trend-key");
-  if (choice) choice.replaceWith($("#trend-key").selectedOptions[0].textContent);
-  content.querySelector("#export-excel").remove();
-  content.querySelector("#export-status").remove();
-  content.querySelector(".prompt-actions")?.remove();
-  content.querySelector("#audit-filters").remove();
-  content.querySelector(".filter-meta").remove();
-  content.querySelectorAll("[data-cause], [data-todo]").forEach((button) => button.remove());
-  const agent = content.querySelector("#agent-panel");
-  agent.querySelectorAll('[data-rejected="true"], .decision-editor, #agent-prior').forEach((node) => node.remove());
-  if (agent.querySelector(".agent-result")) {
-    agent.querySelectorAll("#agent-controls, #agent-destination, #agent-advanced, #agent-transfer, .explore-more")
-      .forEach(node => node.remove());
-    agent.open = true;
-  } else {
-    agent.remove();
-  }
-  content.querySelector("#audit-rows").innerHTML = detailTable(auditRows(opened), false);
-  layoutTables(content);
-  const css = await (await cssRequest).text();
-  const markup = '<!doctype html><html lang="zh-CN" data-theme="' + document.documentElement.dataset.theme + '"><meta charset="utf-8"><meta name="viewport" content="width=device-width">' +
-    "<title>稽核报告 #" + opened.id + "</title><style>" + css + "</style><main>" +
-    content.outerHTML + "</main></html>";
-  downloadText(markup, "text/html;charset=utf-8", "指标稽核报告-" + opened.id + ".html");
+    table(["指标", info.kind === "cloud" ? "检查口径版本" : "基线口径版本", "覆盖分组数", "不可比原因"], Object.entries(info.metrics).map(([key, meta]) =>
+      cells([names[key], meta.version?.slice(0,12), meta.coverage, meta.reason || "—"]))) +
+    (info.values ? table(["指标", "分组", info.kind === "cloud" ? "模型值" : "基线值"], Object.entries(info.values).flatMap(([k,values]) =>
+      Object.entries(values).map(([bucket,value]) => cells([names[k],bucket,value])))) : "");
 }
 
 function localTime(value) {
   return new Date(value).toLocaleString("zh-CN", {hour12: false});
 }
 
-$("#cleanup-history").onclick = async () => {
-  const keep = $("#keep-history").valueAsNumber, note = $("#cleanup-note");
-  if (!$("#keep-history").reportValidity()) return;
-  try {
-    const {count} = await api("/api/history/cleanup", {keep});
-    note.textContent = "可清理 " + count + " 条运行记录。";
-    if (!count || !confirm("保留最近 " + keep + " 条及受保护记录，清理更早的其余运行（当前 " + count + " 条）？")) return;
-    const done = await api("/api/history/cleanup", {keep, confirm:true});
-    note.textContent = "已清理 " + done.count + " 条。" + (done.backup ? "备份位置 " + done.backup : "");
-    await refreshHistory();
-  } catch (error) { note.textContent = error.message; }
-};
-
 async function refreshHistory(initial = false) {
   const root = $("#history-list");
   try {
     const history = await api("/api/history");
     $("#history-count").textContent = history.length + " 条";
-    root.innerHTML = history.length ? table(["编号", "运行时间", "工作簿", "报表版本", "SQL 来源", "报告"],
-      history.map((row) => cells(["#" + row.id, localTime(row.created), row.name, modes[row.mode], row.engine]).replace(
+    root.innerHTML = history.length ? table(["编号", "运行时间", "工作簿", "报表版本", "隔离情况", "SQL 来源", "报告"],
+      history.map((row) => cells(["#" + row.id, localTime(row.created), row.name, modes[row.mode] || "旧版记录", isolationLabel(row), row.engine]).replace(
         "</tr>", '<td><button type="button" data-id="' + row.id + '">查看</button></td></tr>'))) : "<p>暂无记录。</p>";
     for (const button of root.querySelectorAll("[data-id]")) {
       button.addEventListener("click", async () => {
         try {
+          const selected = await api("/api/history/" + button.dataset.id);
           if ($("#history-dialog").open) $("#history-dialog").close();
-          showReport(await api("/api/history/" + button.dataset.id));
+          showReport(selected);
         } catch (error) {
           root.insertAdjacentHTML("afterbegin", '<p class="form-error" role="alert">' + esc(error.message) + "</p>");
         }
@@ -1656,16 +1119,11 @@ async function refreshHistory(initial = false) {
   }
 }
 
-$("#history-expand").addEventListener("click", () => {
-  $("#history-large").append($("#history-list"));
+$("#history-expand").onclick = () => {
   $("#history-dialog").showModal();
   $("#history-close").focus();
-});
-$("#history-close").addEventListener("click", () => $("#history-dialog").close());
-$("#history-dialog").addEventListener("close", () => {
-  $("#history-compact").append($("#history-list"));
-  $("#history-expand").focus({preventScroll: true});
-});
+};
+$("#history-close").onclick = () => $("#history-dialog").close();
 
 $("#add").addEventListener("click", () => openImport());
 function openImport(context = null) {
@@ -1713,10 +1171,13 @@ function selectedMonths() {
 
 async function syncBaseline() {
   const kind = $("#baseline-type").value;
-  $("#business-panel").hidden = $("#mode").value !== "excel";
+  $("#baseline-options summary").textContent = "基线设置与导出 · " + $("#baseline-type").selectedOptions[0].textContent;
+
   if (kind === "business" && !$("#business-panel").hidden) $("#business-panel").open = true;
-  $("#baseline-fields").hidden = kind !== "external";
+
   $("#snapshot-field").hidden = kind !== "snapshot";
+  $("#baseline-export").hidden = $("#check-note").hidden = $("#cache-note").hidden = kind !== "cloud";
+  $("#baseline-preview").textContent = kind === "cloud" ? "预览检查结果" : "预览所选基线";
   $("#baseline-preview").hidden = kind === "history";
   $("#baseline-summary").textContent = kind === "history" ? "按历史运行逐组匹配，运行后查看来源。" : "";
   if (kind === "snapshot") {
@@ -1728,7 +1189,7 @@ async function syncBaseline() {
     } catch (err) { $("#run-error").textContent = err.message; }
   }
 }
-$("#mode").addEventListener("change", syncBaseline);
+
 $("#baseline-type").addEventListener("change", syncBaseline);
 $("#rules-section").addEventListener("input", () => { $("#baseline-summary").textContent = ""; });
 $("#strict-evidence").onchange = event => {
@@ -1766,6 +1227,7 @@ function resetFiles(files = []) {
   else $("#source-files").value = "";
 }
 $("#path").oninput = () => resetFiles();
+$("#combine-files").onchange = () => resetFiles(chosenFiles);
 $("#source-files").onchange = e => resetFiles(e.target.files);
 $("#file-drop").ondragover = e => { e.preventDefault(); $("#file-drop").classList.add("dragging"); };
 $("#file-drop").ondragleave = () => $("#file-drop").classList.remove("dragging");
@@ -1776,28 +1238,78 @@ $("#file-drop").ondrop = e => {
   resetFiles(e.dataTransfer.files);
 };
 
+async function uploadFile(file) {
+  const response = await fetch("/api/files/upload", {method:"POST", body:file,
+    headers:{"Content-Type":"application/octet-stream", "X-Filename":encodeURIComponent(file.name)}});
+  const out = await response.json();
+  if (!response.ok) throw new Error(file.name + " · " + out.error);
+  return out.path;
+}
+
+function renderBaselinePickers(data) {
+  const root = $("#baseline-fields");
+  root.replaceChildren();
+  const names = [data.name, ...(data.batch || []).map(f=>f.path.split(/[\\/]/).pop())];
+  names.forEach((name, index) => {
+    const picker = $("#baseline-picker").content.firstElementChild.cloneNode(true);
+    const path = picker.querySelector("input[type=text]");
+    const file = picker.querySelector("input[type=file]");
+    const button = picker.querySelector("button");
+    path.id = index ? "baseline-path-" + index : "baseline-path";
+    if (names.length > 1) picker.querySelector("span").textContent = name + " · 对应基线 Excel 路径";
+    path.oninput = () => {
+      $("#baseline-type").value = "external";
+      syncBaseline();
+      $("#run-error").textContent = "";
+    };
+    button.onclick = () => file.click();
+    file.onchange = async () => {
+      const selected = file.files[0];
+      if (!selected) return;
+      file.value = "";
+      path.value = "";
+      path.oninput();
+      path.disabled = button.disabled = true;
+      button.textContent = "读取中…";
+      try {
+        if (!/\.(xlsx|xlsm|xls|xlsb|xltx|xltm)$/i.test(selected.name)) throw new Error("请选择 Excel 基线文件。");
+        path.value = await uploadFile(selected);
+        if (path.isConnected) path.oninput();
+      } catch (error) {
+        if (path.isConnected) $("#run-error").textContent = "基线文件读取失败。" + error.message;
+      } finally {
+        path.disabled = button.disabled = false;
+        button.textContent = "选择基线文件";
+      }
+    };
+    root.append(picker);
+  });
+}
+
 async function selectedFiles() {
   if (filePreview) return filePreview;
   let path = $("#path").value.trim();
   if (chosenFiles.length) {
     const paths = [];
-    for (const file of chosenFiles) {
-      const response = await fetch("/api/files/upload", {method:"POST", body:file,
-        headers:{"Content-Type":"application/octet-stream", "X-Filename":encodeURIComponent(file.name)}});
-      const out = await response.json();
-      if (!response.ok) throw new Error(out.error);
-      paths.push(out.path);
-    }
+    for (const file of chosenFiles) paths.push(await uploadFile(file));
     path = paths.join("\n");
   }
   if (!path) throw new Error("请选择文件或粘贴路径。");
   if (!/[\n\r]|\.(?:csv|tsv)"?$/i.test(path)) return {path};
-  const preview = await api("/api/files/preview", {path});
+  const paths = path.split(/[\r\n]+/).map(p=>p.trim()).filter(Boolean);
+  const independent = paths.length > 1 && !$("#combine-files").checked;
+  if (paths.length > 32 || new Set(paths).size !== paths.length) throw new Error("请提供 1 至 32 个不同的文件。");
+  const inputs = [], sheets = [];
+  for (const file of independent ? paths : [path]) {
+    const preview = await api("/api/files/preview", {path:file});
+    inputs.push({path:file, preview_digest:preview.digest});
+    for (const sheet of preview.sheets) sheets.push({...sheet, name:independent ? file.split(/[\\/]/).pop() + " · " + sheet.name : sheet.name});
+  }
   $("#file-preview").innerHTML = "<p>请核对编码和列分隔。每表最多预览前 5 行、16 列。</p>" +
-    preview.sheets.map(sheet => "<strong>" + esc(sheet.name + " · " + sheet.reader) + "</strong>" +
+    sheets.map(sheet => "<strong>" + esc(sheet.name + " · " + sheet.reader) + "</strong>" +
       table(Array.from({length:Math.max(0,...sheet.rows.map(r=>r.length))}, (_,i)=>"列 " + (i+1)),
         sheet.rows.map(cells))).join("");
-  filePreview = {path, preview_digest:preview.digest};
+  filePreview = {...inputs[0], batch:inputs.slice(1)};
   return null;
 }
 
@@ -1812,16 +1324,16 @@ $("#import-form").addEventListener("submit", async (event) => {
   try {
     const selection = await selectedFiles();
     if (!selection || !$("#import-dialog").open) return;
-    const data = await api("/api/import", {...selection, model: useModel, document: $("#doc-text").value,
+    const {batch, ...first} = selection;
+    const data = await api("/api/import", {...first, model: useModel, document: $("#doc-text").value,
       ...(context ? {explore_run: context.run.id} : {}),
       ...(useModel && cloudConfig ? {cloud: cloudConfig} : {})});
     if (!$("#import-dialog").open || pendingExploration !== context) return;
-    showInput(data, useModel);
+    showInput({...data,batch}, useModel);
     $("#run-error").textContent = "";
     $("#import-dialog").close();
     if (context) {
-      $("#results").hidden = false;
-      workspaceState(true);
+      workspaceState(false);
       fillExploration(context);
     } else {
       $("#input-section").scrollIntoView({block: "start"});
@@ -1839,6 +1351,62 @@ $("#import-form").addEventListener("submit", async (event) => {
     button.textContent = filePreview ? "确认预览并读入" : "读入数据";
   }
 });
+async function executeBatch(payload, batch, action, baselinePaths) {
+  const root = $("#batch-results");
+  root.replaceChildren();
+  const first = imported, consent = {};
+  let latest;
+  for (const [index,file] of [null, ...batch].entries()) {
+    const line = document.createElement("div");
+    root.append(line);
+    let name = file ? file.path.split(/[\\/]/).pop() : first.name;
+    line.textContent = name + " · 处理中…";
+    try {
+      let current = payload;
+      if (file) {
+        const data = await api("/api/import", {...file, document:payload.document});
+        name = data.name;
+        if (!data.version || !data.months.length) throw new Error("未识别期间或映射有变化，请单独导入核对。");
+        if (!confirm(name + " · " + data.months.join("、") + "。确认沿用首份文件已确认的指标口径和设置？")) {
+          line.textContent = name + " · 已跳过";
+          continue;
+        }
+        const mapping = Object.fromEntries(data.roles.map(r => [r.id, data.layout[r.id] || null]));
+        current = {...payload, ...file, version:data.version, months:data.months, mapping, isolate:[]};
+      }
+      current.baseline_path = baselinePaths[index] || null;
+      line.textContent = name + " · 核对行级问题…";
+      if (!await confirmIssues(current, consent)) {
+        line.textContent = name + " · 已取消，调整映射请单独导入";
+        continue;
+      }
+      line.textContent = name + " · 正在校验…";
+      if (action === "export") {
+        const out = await api("/api/baselines/export", current);
+        line.textContent = name + " · " + out.usage + " · " + out.path;
+      } else if (action === "preview") {
+        line.innerHTML = "<strong>" + esc(name) + "</strong>" +
+          baselineSummary(await api("/api/baselines/preview", current), activeLabels);
+      } else {
+        latest = await api("/api/run", current);
+        const id = latest.id;
+        line.textContent = name + " · " + (latest.cloud_origin ? latest.cloud_origin.usage + " · " : "") + latest.conclusion.status + " ";
+        const view = document.createElement("button");
+        view.textContent = "查看报告 #" + id;
+        view.onclick = async () => showReport(await api("/api/history/" + id));
+        line.append(view);
+      }
+    } catch (error) {
+      line.className = "form-error";
+      line.textContent = name + " · " + error.message;
+    }
+  }
+  if (latest) {
+    showReport(latest, true);
+    await refreshHistory();
+  }
+}
+
 async function executeAudit(action) {
   if (imported.mapping_changed?.length) {
     $("#run-error").textContent = imported.plan_status;
@@ -1888,13 +1456,25 @@ async function executeAudit(action) {
   }
   const baseline_type = $("#baseline-type").value;
   const useBaseline = !exporting && baseline_type === "external";
-  const baselinePath = useBaseline ? $("#baseline-path").value.trim() : null;
-  if (useBaseline && !baselinePath) {
-    errorBox.textContent = "请填写自选基线 Excel 的本机路径。";
-    $("#baseline-path").focus();
+  const inputs = [...document.querySelectorAll("#baseline-fields input[type=text]")];
+  const baselinePaths = useBaseline ? inputs.map(input => input.value.trim()) : [];
+  const missingPath = useBaseline && inputs.find(input => !input.value.trim() || input.disabled);
+  if (missingPath) {
+    errorBox.textContent = missingPath.disabled ? "基线文件正在读取，请稍候。" : "请为每份数据选择基线文件或填写本机路径。";
+    $("#baseline-options").open = true;
+    missingPath.focus();
     return;
   }
-  if (exporting && !confirm("该基线由本工作台按已确认口径重算生成，不是独立第三方结果。确认导出？")) return;
+  const useCloud = exporting || baseline_type === "cloud";
+  const batch = imported.batch || [];
+  if (batch.length && !useCloud && !useBaseline && baseline_type !== "history") {
+    errorBox.textContent = "多份独立文件可选自动历史、口径可复现性检查或逐份指定基线文件。使用其他参照时，请单独导入对应文件。";
+    return;
+  }
+  if (useCloud && !cloudConfig) {
+    errorBox.textContent = "口径可复现性检查缺少接口配置。请在云端模型设置中配置并启用服务地址、模型 ID 和 API Key。";
+    return;
+  }
   $("#baseline-export").disabled = $("#baseline-preview").disabled = button.disabled = true;
   $("#add").disabled = true;
   button.textContent = "校验中…";
@@ -1902,10 +1482,13 @@ async function executeAudit(action) {
   try {
     const timing = Object.fromEntries([...document.querySelectorAll("[data-time]")].map(i => [i.dataset.time, i.value]));
     const payload = {path: imported.path, preview_digest: imported.preview_digest, document: imported.document, version: imported.version,
-      model: action === "run" && imported.model, months, timing, confirmed_fields, strict_evidence,
-      baseline_type, snapshot_id:Number($("#snapshot-id").value), mode: exporting ? "simulation_base" : $("#mode").value,
-      rules, baseline_path: baselinePath, top_n: $("#top-n").valueAsNumber};
-    if (payload.model && cloudConfig) payload.cloud = cloudConfig;
+      model: action === "run" && !useBaseline && imported.model, months, timing, confirmed_fields, strict_evidence,
+      baseline_type, snapshot_id:Number($("#snapshot-id").value), mode: exporting || (preview && useCloud) ? "source" : "excel",
+      rules, baseline_path: baselinePaths[0] || null, top_n: $("#top-n").valueAsNumber};
+    if (useCloud) {
+      payload.baseline_profile_id = cloudConfig.profile_id;
+      payload.model = false;
+    } else if (payload.model && cloudConfig) payload.cloud = cloudConfig;
     if (payload.mode === "excel") {
       payload.report_sql = Object.fromEntries([...document.querySelectorAll("[data-business]")]
         .filter((input) => input.value.trim()).map((input) => [input.dataset.business, input.value]));
@@ -1930,13 +1513,15 @@ async function executeAudit(action) {
     }
     payload.item_policy = itemPolicy();
     payload.mapping = currentMapping();
+    if (batch.length) {
+      await executeBatch(payload, batch, action, baselinePaths);
+      return;
+    }
     if (!await confirmIssues(payload)) return;
     if (exporting) {
       const out = await api("/api/baselines/export", payload);
-      $("#baseline-type").value = "external";
-      await syncBaseline();
-      $("#baseline-path").value = out.path;
-      $("#baseline-summary").textContent = "已导出并选中本工作台重算基线。";
+      $("#baseline-options").open = true;
+      $("#baseline-summary").textContent = out.usage + " · 已导出检查结果 · " + out.path;
       return;
     }
     if (preview) {
@@ -2098,7 +1683,7 @@ api("/api/config").then(async (config) => {
   $("#manage-metrics").onclick = () => { catalog.showModal(); loadCatalog(); };
   $("#catalog-filter").onchange = $("#catalog-search").oninput = renderCatalog;
   $("#catalog-close").onclick = () => catalog.close();
-  $("#catalog-add").onclick = $("#new-metric").onclick = () => openEditor(null);
+  $("#catalog-add").onclick = () => openEditor(null);
   list.onclick = async event => {
     const button = event.target.closest("button[data-action]");
     if (!button) return;
@@ -2202,183 +1787,20 @@ function highlight(hash) {
     else link.removeAttribute("aria-current");
   }
 }
-for (const link of document.querySelectorAll("nav a")) link.onclick = () => {
-  highlight(link.hash);
-  if (link.hash === "#whole-book") $("#whole-book").open = true;
-  if (link.hash === "#agent-panel") $("#agent-panel").open = true;
-  if (link.hash === "#history") $("#history-details").open = true;
+for (const link of document.querySelectorAll("nav a")) link.onclick = event => {
+  event.preventDefault();
+  const showing = link.hash === "#results";
+  workspaceState(showing);
+  $(link.hash).scrollIntoView({block:"start"});
 };
 function workspaceState(showing) {
-  for (const el of document.querySelectorAll(".report-nav, #progress-card")) el.hidden = !showing;
-  for (const id of ["input-section", "rules-section", "whole-book"]) $('nav a[href="#' + id + '"]').hidden = !imported || (id === "whole-book" && Boolean(imported.preview_digest));
-  $("#screen-name").textContent = showing ? "报告总览" : "数据与映射";
+  $("#results").hidden = !showing;
+  $("#input-section").hidden = $("#rules-section").hidden = showing || !imported;
+  $("#whole-book").hidden = showing || !imported || Boolean(imported.preview_digest);
+  $('nav a[href="#input-section"]').hidden = !imported;
+  $('nav a[href="#results"]').hidden = !report;
+  $("#screen-name").textContent = showing ? "当前报告" : "本次配置";
   highlight(showing ? "#results" : "#input-section");
-}
-
-const evidenceKinds = ["已确认", "可复现", "源表证据", "排查线索", "待定位"];
-const tones = ["ok", "info", "notice", "warn", "block"];
-function badge(value) {
-  const tone = {"正常":"ok","通过":"ok","结果一致":"ok","未提供":"info","有差异":"warn","已修复":"ok","已确认原因":"ok","重要":"warn","提示":"notice",
-    "数值偏差":"warn","待查":"notice","误报":"info","已识别":"ok","未识别":"notice","文档冲突":"block"}[value] || "block";
-  return `<span class="badge ${tone}">${esc(value)}</span>`;
-}
-function fmt(n, digits = 2) {
-  return Number(n).toLocaleString("zh-CN", {maximumFractionDigits: digits});
-}
-function measure(metric, value, delta = false) {
-  if (value == null || !Number.isFinite(+value)) return "—";
-  const storedUnit = definitions[metric].unit;
-  const percent = metric === "conversion" && storedUnit === "%";
-  const unit = percent ? (delta ? " 个百分点" : "%") :
-    (storedUnit ? " " + esc(storedUnit) : "");
-  return (delta && value > 0 ? "+" : "") +
-    fmt(percent ? value * 100 : value, percent ? 4 : definitions[metric].precision) + unit;
-}
-function meter(pct, tone = "info") {
-  return `<svg class="meter ${tone}" viewBox="0 0 100 6" preserveAspectRatio="none" aria-hidden="true">
-    <rect width="100" height="6"/><rect width="${Math.min(100, Math.max(0, pct))}" height="6"/></svg>`;
-}
-function summarise(rows, causes, result) {
-  const chosen = Object.keys(labels).filter(key => result.rules[key]);
-  const items = chosen.map(key => {
-    const groups = rows.filter(r => r.metric === key);
-    const valid = groups.filter(r => r.difference != null && Number.isFinite(+r.difference));
-    const base = valid.reduce((n,r) => n + Math.abs(r.expected), 0);
-    const total = valid.reduce((n,r) => n + Math.abs(r.difference), 0);
-    const monthly = key !== "units" && groups.length && groups.every(r => /^\d{4}-\d{2}$/.test(r.bucket));
-    const series = monthly ? groups.slice().sort((a,b) => a.bucket.localeCompare(b.bucket)) : [];
-    return {key, groups, series, peak:valid[0], rate:base ? 100 * total / base : null};
-  });
-  const assigned = new Map();
-  const counts = Array(evidenceKinds.length).fill(0);
-  evidenceKinds.forEach((kind, i) => {
-    for (const item of items) for (const group of causes[item.key]) {
-      if (group.kind !== kind) continue;
-      for (const b of group.buckets) {
-        const id = item.key + ":" + b;
-        if (!assigned.has(id)) assigned.set(id, i);
-      }
-    }
-  });
-  for (const r of rows) if (r.status !== "通过") {
-    const index = r.judgment?.verdict === "已确认原因" ? 0 : assigned.get(r.metric + ":" + r.bucket) ?? 4;
-    counts[index]++;
-  }
-  return {items, counts};
-}
-function conclusion(rows, causes, items) {
-  const important = rows.filter(r => r.severity === "重要");
-  const todo = important.filter(r => !r.judgment?.verdict).length;
-  const target = items.filter(item => item.groups.some(r => r.severity === "重要"))
-    .sort((a,b) => (b.rate ?? -1) - (a.rate ?? -1))[0];
-  const peak = target?.groups.find(r => r.severity === "重要") || rows.find(r => Number(r.difference));
-  const confirmed = rows.find(r => r.metric === peak?.metric && r.bucket === peak?.bucket && r.judgment?.verdict === "已确认原因")
-    || rows.find(r => r.judgment?.verdict === "已确认原因");
-  const reason = Object.entries(causes).flatMap(([key,list]) => list.filter(c => c.kind === "已确认")
-    .map(c => labels[key] + " · " + c.title));
-  const blocked = rows.filter(r => r.severity === "阻断").length;
-  const missed = items.filter(m => !m.groups.length).length;
-  const first = peak ? `${labels[peak.metric]} · ${peak.bucket} 报表${peak.difference > 0 ? "偏高" : "偏低"} ${measure(peak.metric, Math.abs(peak.difference),true).replace("+","")}` :
-    !rows.length ? "没有可对账的分组" : "可比组未发现数值偏差";
-  const why = confirmed ? (confirmed.metric !== peak?.metric ? "另有确认 · " : "") + labels[confirmed.metric] + " · " + confirmed.bucket + " 已人工确认" +
-    (confirmed.judgment.note ? "，" + [...confirmed.judgment.note].slice(0, 32).join("") + (confirmed.judgment.note.length > 32 ? "…" : "") : "，未填原因") :
-    reason[0] || "暂无已确认原因";
-  const done = important.length - todo;
-  $("#progress-card").innerHTML = `<strong>重要分组标注</strong><b>${done} / ${important.length}</b>${meter(important.length ? done / important.length * 100 : 0)}
-    <small>${todo ? "还有 " + todo + " 组待标注" : "暂无待标注的重要分组"}</small>`;
-  return `<h3>偏差与标注进度</h3><strong>${esc(first)}</strong><p>${esc(why)}</p>
-    <p>${todo} 组重要偏差待标注${blocked ? " · " + blocked + " 组阻断" : ""}${missed ? " · " + missed + " 项未完成" : ""}</p>`;
-}
-function distribution(counts) {
-  const total = counts.reduce((a,b) => a+b,0);
-  let x = 0;
-  const bars = counts.map((n,i) => {
-    const w = total ? n/total*100 : 0;
-    x += w;
-    return `<rect class="${tones[i]}" x="${x-w}" width="${w}" height="10"/>`;
-  });
-  return `<div class="chart-title"><h3>证据状态分布</h3><small>异常 ${total} 组 · 已去重</small></div>
-    <svg class="stack" viewBox="0 0 100 10" preserveAspectRatio="none" aria-hidden="true">${bars.join("")}</svg>
-    ${counts.map((n,i) => `<div class="distribution ${tones[i]}"><span>${evidenceKinds[i]}</span><b>${n} 组</b><small>${total ? fmt(100*n/total,1) : 0}%</small></div>`).join("")}`;
-}
-function deviations(items) {
-  const max = Math.max(100,...items.map(m => m.rate || 0));
-  return `<div class="chart-title"><h3>偏差幅度</h3><small>绝对差额占比 · 最大单组差额</small></div>` +
-    items.map(({key, peak, rate}) => `<div class="deviation">
-      <span>${esc(labels[key])}</span>${meter(rate == null ? 0 : 100*rate/max)}
-      <b>${rate == null ? "—" : fmt(rate,2) + "%"}</b><span>${measure(key,peak?.difference,true)}</span></div>`).join("") +
-    `<small>可比组 |差额| 合计 ÷ |重算值| 合计 · ${max > 100 ? "满格 " + fmt(max) + "%" : "分母为零时不计算"}</small>`;
-}
-
-function plot(item, mini = false) {
-  const {series, key} = item;
-  const valid = value => value != null && Number.isFinite(+value);
-  const values = series.flatMap(r => [r.reported, r.expected]).filter(valid).map(Number);
-  if (!values.length || series.length < 2) return "";
-  const lo = Math.min(...values), hi = Math.max(...values);
-  const w = mini ? 98 : 620, h = mini ? 36 : 186;
-  const l = mini ? 2 : 79, top = mini ? 3 : 15, bottom = mini ? 33 : 150;
-  const x = i => l + i * (w-l-(mini ? 2 : 32)) / (series.length-1);
-  const y = n => top + (bottom-top)*(hi === lo ? .5 : (hi-n)/(hi-lo));
-  let grid = "", area = "", points = "", lines = "";
-  if (!mini) for (let i = 0; i <= (hi === lo ? 0 : 3); i++) {
-    const n = hi - (hi-lo)*i/3;
-    const tick = key === "conversion" ? fmt(n*100,2) + "%" :
-      Math.abs(n) >= 10000 ? fmt(n/10000,2) + "万" : fmt(n,2);
-    grid += `<path d="M${l} ${y(n)}H${w-26}"/><text x="${l-10}" y="${y(n)+4}" text-anchor="end">${tick}</text>`;
-  }
-  const connected = i => i > 0 && Date.parse(series[i].bucket+"-01") - Date.parse(series[i-1].bucket+"-01") < 32*86400000;
-  series.forEach((r,i) => {
-    const prev = series[i-1];
-    if (connected(i) && [prev.reported,prev.expected,r.reported,r.expected].every(valid)) {
-      area += `M${x(i-1)} ${y(prev.reported)}L${x(i)} ${y(r.reported)}V${y(r.expected)}L${x(i-1)} ${y(prev.expected)}Z`;
-    }
-    if (!mini && (i === series.length-1 || (i % Math.ceil(series.length/7) === 0 && i < series.length - Math.ceil(series.length/7)))) {
-      grid += `<text x="${x(i)}" y="177" text-anchor="middle">${r.bucket.slice(2).replace("-","/")}</text>`;
-    }
-  });
-  for (const prop of ["reported","expected"]) {
-    let path = "";
-    series.forEach((r,i) => {
-      if (!valid(r[prop])) return;
-      path += (connected(i) && valid(series[i-1][prop]) ? "L" : "M") + x(i) + " " + y(r[prop]);
-      if (!mini && series.length <= 36) points += `<circle class="${prop}" cx="${x(i)}" cy="${y(r[prop])}" r="3.6"><title>${r.bucket} · ${prop === "reported" ? "报表" : "重算"} ${measure(key,r[prop])}</title></circle>`;
-    });
-    lines += `<path class="${prop}" d="${path}"/>`;
-  }
-  return `<svg class="${mini ? "spark" : "lineplot"}" viewBox="0 0 ${w} ${h}" ${mini ? 'aria-hidden="true"' : 'role="img" aria-label="月度报表与重算趋势，逐月数值见对账明细"'}>
-    <g class="grid">${grid}</g><path class="gap-fill" d="${area}"/>${lines}${points}</svg>`;
-}
-function trend(item) {
-  const last = item.series.at(-1);
-  return `<div class="legend"><span>报表值</span><span>重算值</span><small>${last.bucket}　${measure(item.key,last.reported)} / ${measure(item.key,last.expected)}</small></div>` + plot(item);
-}
-function dashboard(rows, causes, result, stats) {
-  const {items, counts} = summarise(rows, causes, result);
-  const monthly = items.filter(item => item.series.length > 1 && item.series.some(r => r.reported != null || r.expected != null));
-  const cards = items.map(({key, peak, series, groups}, index) => {
-    const value = measure(key,peak?.difference,true);
-    const caption = !groups.length ? "未完成" : groups.every(row => row.status === "通过")
-      ? "全部 " + groups.length + " 组通过" : peak && +peak.difference ? "最大偏差 · " + peak.bucket : "存在不可比分组";
-    return `<article class="stat ${["info","ok","warn","notice"][index%4]}"><span>${esc(labels[key])}</span>
-      <div class="metric-readout"><strong>${value}</strong></div>${plot({key, series},true)}
-      <small>${esc(caption)}</small></article>`;
-  });
-  return `<div class="stats metric-cards"><article class="stat warn"><span>重要偏差</span><strong>${stats.important} 组</strong>
-     <small>提示 ${stats.notices} · 分组异常 ${stats.issues}</small></article>${cards.join("")}</div>
-    <div class="dashboard-grid${monthly.length ? "" : " no-trend"}">
-      <section class="sheet conclusion">${conclusion(rows,causes,items)}</section>
-      <section class="sheet deviations">${deviations(items)}</section>
-      ${monthly.length ? `<section class="sheet trends"><div class="chart-title"><h3>月度核对趋势</h3>
-      <select id="trend-key" aria-label="趋势指标">${monthly.map(m=>option(m.key,labels[m.key])).join("")}</select></div>
-      <div id="trend-chart">${trend(monthly[0])}</div></section>` : ""}
-      <section class="sheet evidence-bar">${distribution(counts)}</section>
-    </div>`;
-}
-function updateSummary(rows, causes, result) {
-  const {items,counts} = summarise(rows,causes,result);
-  $("#results .conclusion").innerHTML = conclusion(rows, causes, items);
-  $("#results .evidence-bar").innerHTML = distribution(counts);
 }
 
 // Only the active page is mounted. Exports and print rebuild complete tables.
@@ -2392,7 +1814,7 @@ function pager(page, count) {
 }
 const paged = new WeakMap();
 function prepareTable(table) {
-  if (!table.tBodies[0] || table.matches(".ready")) return;
+  if (!table.tBodies[0] || table.matches(".ready") || table.closest(".compare-matrix")) return;
   table.classList.add("ready");
   const headers = [...table.tHead.rows[0].cells].map(cell => cell.textContent);
   const body = table.tBodies[0];
@@ -2407,14 +1829,14 @@ function prepareTable(table) {
         table.tHead.rows[0].cells[i].classList.add("number");
       }
       if (headers[i] === "状态" && !cell.children.length) cell.innerHTML = badge(cell.textContent);
-      if (headers[i] === "业务 SQL" && !cell.children.length) {
+      if (headers[i] === "业务 SQL" && ["未提供","未完成","有差异","结果一致"].includes(cell.textContent) && !cell.children.length) {
         const [state, ...suffix] = cell.textContent.split(" · ");
         cell.innerHTML = badge(state) + (suffix.length ? " · " + esc(suffix.join(" · ")) : "");
       }
     });
   }
   if (headers.length >= 7) table.classList.add("wide-table");
-  if (!table.isConnected || all.length <= PAGE || (table.closest("#audit-rows") && !table.closest(".drilldown"))) return;
+  if (!table.isConnected || all.length <= PAGE || (table.closest("#audit-rows") && !table.closest(".group-proof"))) return;
   const controls = document.createElement("div");
   table.after(controls);
   const info = {all, page:0, draw(page) {
@@ -2439,14 +1861,6 @@ function layoutTables(root) {
 new MutationObserver(list => {
   for (const change of list) for (const node of change.addedNodes) if (node.nodeType === 1) layoutTables(node);
 }).observe(document.querySelector("main"), {childList:true,subtree:true});
-function restoreTables(copy) {
-  const cloned = copy.querySelectorAll("table");
-  $("#results").querySelectorAll("table").forEach((source,i) => {
-    const info = paged.get(source);
-    if (info) cloned[i].tBodies[0].replaceChildren(...info.all.map(row=>row.cloneNode(true)));
-  });
-  copy.querySelectorAll(".pager").forEach(p => p.remove());
-}
 let afterPrint = [];
 window.addEventListener("beforeprint", () => {
   const body = $("#audit-rows");

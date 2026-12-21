@@ -18,7 +18,7 @@ BINARY_FORMATS = {".xls", ".xlsb"}
 def excel_path(raw_path):
     path = Path(raw_path.strip().strip('"')).expanduser()
     if not path.is_file():
-        raise ValueError("请输入本机上可读取的 Excel 文件路径。")
+        raise ValueError(f"文件读取失败「{path.name}」。请确认路径存在且当前账户可读。")
     if path.suffix.lower() not in XML_FORMATS | BINARY_FORMATS:
         if path.suffix.lower() == ".csv":
             raise ValueError(f"文件「{path.name}」为 CSV，当前仅支持 Excel，未读取任何行。")
@@ -135,10 +135,14 @@ class BinaryWorkbook:
 def open_workbook(path, *, data_only=True):
     if path.suffix.lower() in XML_FORMATS:
         try:
-            with closing(load_workbook(path, read_only=True, data_only=data_only, keep_links=False)) as book:
+            try:
+                source = load_workbook(path, read_only=True, data_only=data_only, keep_links=False)
+            except (KeyError, ValueError, TypeError, IndexError, SyntaxError) as error:
+                raise ValueError(f"文件读取失败「{path.name}」。Excel 内容损坏或格式不受支持。") from error
+            with closing(source) as book:
                 yield book
-        except (BadZipFile, InvalidFileException) as error:
-            raise ValueError("Excel 文件无法读取。请确认文件完整、可打开，并已解除打开密码。") from error
+        except (BadZipFile, InvalidFileException, SyntaxError, OSError, EOFError) as error:
+            raise ValueError(f"文件读取失败「{path.name}」。请检查文件完整性、访问权限和打开密码。") from error
         return
     try:
         from python_calamine import CalamineError, CalamineWorkbook
@@ -148,7 +152,7 @@ def open_workbook(path, *, data_only=True):
         with closing(CalamineWorkbook.from_path(path)) as book:
             yield BinaryWorkbook(book)
     except CalamineError as error:
-        raise ValueError("Excel 文件无法读取。请确认文件完整、可打开，并已解除打开密码。") from error
+        raise ValueError(f"文件读取失败「{path.name}」。请检查文件完整性、访问权限和打开密码。") from error
 
 
 # The existing Excel-only entry points (external baselines and whole-book
@@ -166,7 +170,7 @@ def source_paths(raw):
         if path.suffix.lower() not in TEXT_FORMATS:
             excel_path(str(path))
         elif not path.is_file():
-            raise ValueError(f"无法读取文件「{path.name}」。")
+            raise ValueError(f"文件读取失败「{path.name}」。请检查路径和权限。")
         paths.append(path)
     if not paths or len(paths) > 32 or len(set(paths)) != len(paths):
         raise ValueError("请提供 1 至 32 个不同的文件，每行一个路径。")
@@ -181,11 +185,11 @@ def text_encoding(path):
             with path.open("r", encoding=encoding) as stream:
                 while chunk := stream.read(262144):
                     if "\0" in chunk:
-                        raise ValueError(f"「{path.name}」包含空字符，请另存为 UTF-8 文本。")
+                        raise ValueError(f"文件读取失败「{path.name}」包含空字符，请另存为 UTF-8 文本。")
             return encoding
         except UnicodeDecodeError:
             continue
-    raise ValueError(f"「{path.name}」编码无法识别，请另存为 UTF-8 或 GB18030。")
+    raise ValueError(f"文件读取失败「{path.name}」编码无法识别，请另存为 UTF-8 或 GB18030。")
 
 
 class TextSheet:
@@ -205,7 +209,7 @@ class TextSheet:
                 for row in islice(rows, min_row - 1, max_row):
                     yield tuple(v if v != "" else None for v in row[:max_col])
             except csv.Error as error:
-                raise ValueError(f"「{self.title}」第 {rows.line_num} 行分隔或引号有误。") from error
+                raise ValueError(f"文件读取失败「{self.title}」第 {rows.line_num} 行分隔或引号有误。") from error
 
 
 def safe_sheet(archive, name):
@@ -250,6 +254,7 @@ class NamedSheet:
 
 class SourceBook:
     def __init__(self):
+        self.sheet_files = {}
         self.sheets = {}
 
     def __iter__(self):
@@ -287,6 +292,7 @@ def open_sources(paths, *, accelerate=True):
                     title = path.name + " / " + title
                 if title in result.sheets:
                     raise ValueError(f"工作表「{title}」重名，请区分文件名。")
+                result.sheet_files[title] = path.name
                 result.sheets[title] = sheet if title == sheet.title else NamedSheet(title, sheet)
         yield result
 

@@ -205,6 +205,7 @@ def read_input(paths, mapping, reader):
     formats, currencies = {}, {}
     overview = profile.Overview(cell_info, KNOWN_STATES)
     with reader(paths) as book:
+        sheet_files = dict(getattr(book, "sheet_files", {}))
         sheet_names = [sheet.title for sheet in book]
         catalog = layout.available_sheets(book)
         resolved = layout.resolve(catalog, ROLE_FIELDS, mapping, lambda sheet, row: layout.peek_header(book, sheet, row))
@@ -295,7 +296,7 @@ def read_input(paths, mapping, reader):
     return {
         "name": " + ".join(p.name for p in paths), "path": "\n".join(str(p) for p in paths), "sources": sources, "reports": reports,
         "documents": documents, "sheets": sheets, "months": period["suggested"], "period": period, "units": units,
-        "layout": resolved, "catalog": catalog, "sheet_names": sheet_names,
+        "layout": resolved, "catalog": catalog, "sheet_names": sheet_names, "sheet_files": sheet_files,
         "quality": overview.finish(units), "format_risks": formats, "currencies": currencies,
         "currency_set": sorted({u for values in currencies.values() for u in values}),
         "source_hash": fingerprint(sources), "row_numbers": row_numbers, "observations": observations,
@@ -441,8 +442,11 @@ def load_baseline(raw_path, workbook, rules, *, allow_different_period=False):
         if baseline_months is None and "07" in found:
             monthly = report_data(book, "07", found["07"])
             baseline_months = sorted({str(r.get("月份")) for _, r in monthly["rows"]})
+    if wanted and not any(columns.intersection(reports.get(role, {}).get("columns", {}))
+                          for role, columns in wanted.items()):
+        raise ValueError(f"基线文件「{path.name}」未识别到所选指标列。请核对月度或品类工作表及表头。")
     return {**workbook, "name": path.name, "reports": reports, "units": units,
-            "baseline_months": baseline_months}
+            "baseline_months": baseline_months, "report_file": path.name}
 
 
 def require_fields(sheet, headers, needed):
@@ -1400,14 +1404,6 @@ def row_reason(row, result):
             "数值为空": "报表值或重算值为空，需要检查源值或分母。",
             "数值格式错误": "该分组的值不符合指标的数字格式或整数精度。",
         }.get(status, status)
-    override = result["overrides"].get(row["bucket"])
-    if override:
-        return f"模拟报表单元值由 {override['before']} 改为 {override['after']}。"
-    changed = {item["field"] for item in result["conflict"]}
-    if "include_shipping" in changed:
-        return "模拟报表 SQL 与已确认口径对运费的处理不同。"
-    if "deduplicate" in changed:
-        return "模拟报表 SQL 与已确认口径对会话去重的处理不同。"
     candidates = [item["title"] for item in result.get("hypotheses", []) if row["bucket"] in item.get("matched", [])]
     if candidates:
         return "可能原因：" + "、".join(candidates) + "。复现 SQL 得到了相同的报表值，实际取数逻辑待确认。"
@@ -1455,8 +1451,6 @@ def add_drilldowns(db, metric, rule, months, result, trials, top_n, budget, poli
         measure = "重算构成"
         if not local:
             note = "自定义 SQL 无法可靠拆分到明细。"
-        elif bucket in result["overrides"]:
-            note = "模拟报表直接改值，无对应的订单变动。"
         elif row.get("unit_warning"):
             note = "请先核对转化率的量纲。"
         elif trial or row["expected"] is not None:
@@ -1464,7 +1458,7 @@ def add_drilldowns(db, metric, rule, months, result, trials, top_n, budget, poli
             if trial:
                 title, alternative, extra, residual = trial
                 measure = "试算减重算" if row["expected"] is not None else "试算构成"
-                kind = "已确认" if result["actual_sql"] else "可复现" if not Decimal(residual) else "分组试算"
+                kind = "可复现" if not Decimal(residual) else "分组试算"
                 note = f"{kind} · {title}。报表减完整试算为 {residual}。"
             else:
                 note = "仅展示重算构成，缺少可归因的报表明细。"
@@ -1530,8 +1524,8 @@ def check_sql(db, sql, expected, precision, actual=None, duplicates=(), *, month
     return result, output
 
 
-def run_audit(workbook, rules, mode, sql_generator=None, reference=None, *, top_n=20, report_sql=None, isolate=None, business_values=None, preview=False):
-    if mode not in {"excel", "simulation_base", "simulation_changed", "custom_base"} or rules.keys() - METRICS.keys():
+def run_audit(workbook, rules, mode, sql_generator=None, reference=None, *, top_n=20, report_sql=None, isolate=None, business_values=None, preview=False, baseline_query=None, allow_missing_report=False):
+    if mode not in {"excel", "source", "custom_base"} or rules.keys() - METRICS.keys():
         raise ValueError("校验模式或指标有误。")
     if not rules:
         raise ValueError("至少确认一项口径后才可执行。")
@@ -1546,6 +1540,7 @@ def run_audit(workbook, rules, mode, sql_generator=None, reference=None, *, top_
     budget = {"bytes": MAX_DETAIL_BYTES - 32 * len(METRICS), "rows": MAX_DETAIL_ROWS}
     thresholds = metric_thresholds()
     issues = row_issues(workbook, active_rules(workbook, rules), mode)
+    original = workbook
     workbook, isolation = isolate_rows(workbook, issues, [] if isolate is None else isolate)
     results = {}
     with closing(make_db(workbook)) as db:
@@ -1570,8 +1565,9 @@ def run_audit(workbook, rules, mode, sql_generator=None, reference=None, *, top_
             problem = next((i for i in issues if i["severity"] == "阻断" and metric in i["metrics"] and not i["isolated"]
                             and (i["role"] in SOURCES or i["field"] == DEFINITIONS[metric]["grain"])), None)
             blocked = issue_message(problem) if problem else source_requirements(workbook, metric, rule, check_values=False)
-            if not blocked and mode in {"excel", "custom_base"}:
-                blocked = report_requirements(workbook, metric)
+            report_missing = report_requirements(workbook, metric) if mode in {"excel", "custom_base"} else None
+            if report_missing and not (baseline_query or allow_missing_report):
+                blocked = blocked or report_missing
             if blocked:
                 results[metric] = {"evidence": proof, "blocked": blocked}
                 continue
@@ -1598,7 +1594,6 @@ def run_audit(workbook, rules, mode, sql_generator=None, reference=None, *, top_
             sql = compile_query(metric, rule, workbook["months"], policy=policy)
             checks = {}
             expected = None
-            actual_sql, conflict, overrides = None, [], {}
             detail_trials, trials = {}, []
             try:
                 if reference is not None:
@@ -1620,40 +1615,21 @@ def run_audit(workbook, rules, mode, sql_generator=None, reference=None, *, top_
                     checks["model"] = check
                 if expected is None:
                     expected = query(db, sql)
-                if mode in {"excel", "custom_base"}:
+                actual, duplicates, cells = {}, (), {}
+                if mode in {"excel", "custom_base"} and not report_missing:
                     actual, duplicates, cells = report_values(workbook, metric)
-                    if metric in report_sql:
-                        checks["business"], output = check_sql(
-                            db, report_sql[metric], expected, precision, actual, duplicates,
-                            months=workbook["months"] if DEFINITIONS[metric]["grain"] == "月份" else None)
-                        if output is not None and business_values is not None:
-                            business_values[metric] = output
-                else:
-                    simulated = dict(rule)
-                    if mode == "simulation_changed":
-                        if metric == "gmv" and fields_present(workbook, "03", ["运费"]):
-                            simulated["include_shipping"] = not rule["include_shipping"]
-                        if metric == "conversion":
-                            simulated["deduplicate"] = not rule["deduplicate"]
-                    actual_sql = compile_query(metric, simulated, workbook["months"], policy=policy)
-                    actual = query(db, actual_sql)
-                    conflict = [
-                        {"field": key, "expected": rule[key], "reported": simulated[key]}
-                        for key in rule if rule[key] != simulated[key]
-                    ]
-                    if mode == "simulation_changed" and metric == "units" and actual:
-                        key = min(actual)
-                        overrides[key] = {"before": actual[key], "after": actual[key] + 1}
-                        actual[key] += 1
-                    duplicates, cells = (), {}
+                if metric in report_sql:
+                    checks["business"], output = check_sql(
+                        db, report_sql[metric], expected, precision, actual, duplicates,
+                        months=workbook["months"] if DEFINITIONS[metric]["grain"] == "月份" else None)
+                    if output is not None and business_values is not None:
+                        business_values[metric] = output
                 rows = compare(expected, actual, precision, duplicates, workbook["months"] if DEFINITIONS[metric]["grain"] == "月份" else (),
                                **thresholds[metric])
                 for row in rows:
                     row["cells"] = cells.get(row["bucket"], [])
                     if DEFINITIONS[metric]["grain"] == "品类":
                         row["months"] = workbook["months"]
-                if conflict:
-                    detail_trials = {row["bucket"]: ("模拟报表规则", simulated, (), "0") for row in rows}
                 hypotheses = possible_causes(db, workbook, metric, rule, workbook["months"], actual, rows, detail_trials, trials) if (
                     not preview and mode in {"excel", "custom_base"} and any(row["status"] in {"数值偏差", "重算缺行"} for row in rows)
                 ) else []
@@ -1662,12 +1638,11 @@ def run_audit(workbook, rules, mode, sql_generator=None, reference=None, *, top_
                 results[metric] = {"evidence": proof, "blocked": f"查询或对账失败：{error}", "sql": sql}
                 continue
             results[metric] = {
-                "evidence": proof, "sql": sql, "actual_sql": actual_sql, "conflict": conflict,
-                "overrides": overrides, "rows": rows, "trials": trials, "hypotheses": hypotheses, "aliases": aliases,
+                "evidence": proof, "sql": sql, "rows": rows, "trials": trials, "hypotheses": hypotheses, "aliases": aliases,
                 "sql_checks": checks,
             }
             for row in rows:
-                row["reason"] = row_reason(row, results[metric])
+                row["reason"] = report_missing or row_reason(row, results[metric])
                 if metric == "conversion" and row["status"] == "数值偏差":
                     reported, expected_rate = row["reported"], row["expected"]
                     if 1 < reported <= 100 or (0 < reported <= 1 and isclose(reported, expected_rate * 100, rel_tol=0.01)):
@@ -1675,6 +1650,14 @@ def run_audit(workbook, rules, mode, sql_generator=None, reference=None, *, top_
                         row["reason"] += " " + row["unit_warning"]
             if metric in BUILTINS and not preview:
                 add_drilldowns(db, metric, rule, workbook["months"], results[metric], detail_trials, top_n, budget, policy)
+        if baseline_query:
+            baseline_query(db, workbook, rules, results, isolation)
+    diagnostic_data = {}
+    if not preview:
+        import diagnostics
+        before = run_audit(original, rules, mode, reference=reference, preview=True,
+                           allow_missing_report=allow_missing_report or bool(baseline_query)) if isolation["count"] else None
+        diagnostic_data = diagnostics.build(original, workbook, rules, results, issues, before)
     defaults = proposals(workbook)
     for metric, rule in rules.items():
         if metric in report_sql and "blocked" in results[metric]:
@@ -1712,6 +1695,6 @@ def run_audit(workbook, rules, mode, sql_generator=None, reference=None, *, top_
         "strict_evidence": workbook.get("strict_evidence", False),
         "quality": quality,
         "unselected": {k: METRICS[k][0] for k in METRICS if k not in rules},
-        "metrics": results, "risks": risks, "issues": issues, "isolation": isolation,
+        "diagnostics": diagnostic_data, "metrics": results, "risks": risks, "issues": issues, "isolation": isolation,
         "metric_snapshot": [metric_snapshot(k, results[k], thresholds[k], workbook, rules[k]) for k in METRICS if k in rules],
     }

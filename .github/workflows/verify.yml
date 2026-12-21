@@ -28,7 +28,9 @@ jobs:
       - name: Check Python syntax
         run: python -c "import pathlib; [compile(p.read_bytes(), str(p), 'exec') for p in pathlib.Path('.').glob('*.py')]"
       - name: Check browser script syntax
-        run: node --check web/app.js
+        run: |
+          node --check web/app.js
+          node --check web/report.js
       - name: Run generated workbook and offline model tests
         run: python -B verify_ci.py
       - name: Verify approvals, concurrency, version restore and historical exports

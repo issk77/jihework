@@ -43,6 +43,8 @@ def verify_custom_baseline(base, payload, builtin, history, before):
             category = book.create_sheet("品类基线")
             category.append(["品类", "销量(件)"])
             for row in builtin["metrics"]["units"]["rows"]:
+                if row["expected"] is None:
+                    continue
                 category.append([row["bucket"], row["expected"]])
             book.save(baseline_path)
             custom = fetch(base, "/api/run", {**payload, "mode": "excel", "baseline_path": str(baseline_path)})
@@ -100,7 +102,7 @@ def verify_flexible_input(base, history):
         remapped = fetch(base, "/api/import", {"path": str(path), "mapping": mapping})
         run = fetch(base, "/api/run", {"path": str(path), "version": remapped["version"], "mapping": mapping,
                                      "months": remapped["months"], "confirmed_fields": remapped["rules"],
-                                     "rules": {"orders": remapped["rules"]["orders"]}, "mode": "excel"})
+                                     "rules": {"orders": remapped["rules"]["orders"]}, "mode": "excel", "baseline_type": "history"})
         result = run["metrics"]["orders"]["rows"][0]
         assert (result["reported"], result["expected"], result["cells"]) == (5, 2, ["额外报表!C16"])
         assert run["metrics"]["conversion"]["blocked"].startswith("缺少")
@@ -352,7 +354,7 @@ def verify_cloud_workbook(base, path, history):
         params = {"path": str(path), "model": True, "cloud": settings,
                   "document": "有效订单数：按订单号去重。核验页面配置。"}
         opened = fetch(base, "/api/import", params)
-        result = fetch(base, "/api/run", {**params, "version": opened["version"], "mode": "excel",
+        result = fetch(base, "/api/run", {**params, "version": opened["version"], "mode": "excel", "baseline_type": "history",
                                          "months": opened["months"], "confirmed_fields": defaults,
                                          "rules": {"orders": defaults["orders"]}})
         assert result["metrics"]["orders"]["sql_checks"]["model"]["rule"]["different"] == 0
@@ -363,7 +365,7 @@ def verify_cloud_workbook(base, path, history):
         assert settings["api_key"].encode() not in history.read_bytes()
 
 
-def verify_drilldowns(base, payload, actual, changed):
+def verify_drilldowns(base, payload, actual):
     rows = [r for m in actual["metrics"].values() for r in m["rows"]]
     details = [r["drilldown"] for r in rows]
     assert all(0 < len(d["items"]) <= 20 for d in details)
@@ -374,14 +376,6 @@ def verify_drilldowns(base, payload, actual, changed):
         assert items == sorted(items, key=lambda item: (-abs(item["value"]), item["id"]))
         assert len({item["id"] for item in items}) == len(items)
     assert any(item["value"] < 0 for d in details for item in d["items"])
-    assert all(not r["drilldown"]["items"] for r in changed["metrics"]["units"]["rows"] if r["status"] != "通过")
-    orders = audit.load_input(payload["path"])["sources"]["orders"]
-    for row in changed["metrics"]["gmv"]["rows"]:
-        shipping = {order[0]: order[6] for order in orders if order[1][:7] == row["bucket"]
-                    and order[3] in changed["rules"]["gmv"]["states"] and order[6]}
-        assert sum(shipping.values()) == float(row["difference"])
-        ranked = sorted(shipping.items(), key=lambda pair: (-abs(pair[1]), pair[0]))
-        assert [(i["id"], i["value"]) for i in row["drilldown"]["items"]] == ranked[:20]
     original = fetch(base, f'/api/history/{actual["id"]}')
     for metric in original["metrics"].values():
         for row in metric["rows"]:
@@ -397,12 +391,12 @@ def verify_drilldowns(base, payload, actual, changed):
         assert len(exported) == 20 and all(r[1:3] == ("月度 GMV", group["bucket"]) for r in exported)
         for row, item in zip(exported, group["drilldown"]["items"], strict=True):
             assert row[4] == item["id"] and abs(row[6] - item["value"]) < 1e-8
-    single = fetch(base, "/api/run", {**payload, "mode": "excel", "top_n": 1})
+    single = fetch(base, "/api/run", {**payload, "mode": "excel", "baseline_type": "history", "top_n": 1})
     for metric, result in single["metrics"].items():
         for row, full in zip(result["rows"], actual["metrics"][metric]["rows"], strict=True):
             assert row["drilldown"]["items"] == full["drilldown"]["items"][:1]
     try:
-        fetch(base, "/api/run", {**payload, "mode": "excel", "top_n": 51})
+        fetch(base, "/api/run", {**payload, "mode": "excel", "baseline_type": "history", "top_n": 51})
     except HTTPError as error:
         assert error.code == 400 and "下钻" in json.load(error)["error"]
     else:
@@ -468,11 +462,11 @@ def verify_verdicts(base, payload, actual, history):
     assert saved["note"] not in audit.encode(after)
     before["metrics"]["orders"]["verdict_counts"]["已确认原因"] += 1
     assert before == after
-    again = fetch(base, "/api/run", {**payload, "mode": "excel"})
+    again = fetch(base, "/api/run", {**payload, "mode": "excel", "baseline_type": "history"})
     row = again["metrics"]["orders"]["rows"][0]
     assert row["previous_judgment"] == saved and "judgment" not in row
     assert not again["drift"] and not again["uncompared"]
-    other = fetch(base, "/api/run", {**payload, "mode": "excel", "rules": {
+    other = fetch(base, "/api/run", {**payload, "mode": "excel", "baseline_type": "history", "rules": {
         "orders": {**payload["rules"]["orders"], "deduplicate": False}}})
     assert "previous_judgment" not in other["metrics"]["orders"]["rows"][0]
     for target in (run_id, again["id"]):
@@ -502,23 +496,24 @@ def verify_drift(path, history):
         assert same["engine"] != original["engine"] and same["baseline"] == original["id"]
         assert not same["drift"] and not same["uncompared"]
 
+        db = Path(folder) / "monthly.sqlite3"
         first = workbook["months"][0]
         partial = {**workbook, "months": workbook["months"][1:]}
-        recent = save_run(db, audit.run_audit(partial, rules, "simulation_base"))
-        full = save_run(db, audit.run_audit(workbook, rules, "simulation_base"))
+        recent = save_run(db, audit.run_audit(partial, rules, "excel"))
+        full = save_run(db, audit.run_audit(workbook, rules, "excel"))
         assert full["baseline"] == recent["id"] and full["uncompared_groups"] == {"orders": [first]}
-        newest = save_run(db, audit.run_audit(partial, rules, "simulation_base"))
+        newest = save_run(db, audit.run_audit(partial, rules, "excel"))
         orders = workbook["sources"]["orders"]
         removed = next(row[0] for row in orders if row[1][:7] == first and row[3] in rules["orders"]["states"])
         sources = {**workbook["sources"], "orders": [row for row in orders if row[0] != removed]}
         updated = {**workbook, "sources": sources, "source_hash": audit.fingerprint(sources)}
-        changed = save_run(db, audit.run_audit(updated, rules, "simulation_base"))
+        changed = save_run(db, audit.run_audit(updated, rules, "excel"))
         assert changed["source_hash"] != full["source_hash"] and not changed["uncompared"]
         assert changed["baseline_ids"] == [newest["id"], full["id"]]
         assert len(changed["drift"]) == 1
         change = changed["drift"][0]
         assert change["bucket"] == first and change["baseline_id"] == full["id"]
-        assert change["before"] == change["after"] == "通过"
+        assert change["before_reported"] == change["after_reported"]
         assert change["before_expected"] - change["after_expected"] == 1
 
 
@@ -539,7 +534,7 @@ def verify_definition_checks(base, path, history):
     assert competing["rules"]["gmv"]["include_shipping"] is None
     rule = {**gmv, "include_shipping": False}
     sql = audit.compile_query("gmv", gmv, opened["period"]["report"]) + "\n-- local-only-query"
-    payload = {**source, "months": opened["period"]["report"], "confirmed_fields": {"gmv": rule}, "rules": {"gmv": rule}, "version": opened["version"], "mode": "excel"}
+    payload = {**source, "months": opened["period"]["report"], "confirmed_fields": {"gmv": rule}, "rules": {"gmv": rule}, "version": opened["version"], "mode": "excel", "baseline_type": "history"}
     checked = fetch(base, "/api/run", {**payload, "report_sql": {"gmv": sql}})
     metric = checked["metrics"]["gmv"]
     assert any(i.get("field") == "include_shipping" for i in metric["document_issues"])
@@ -714,7 +709,7 @@ def verify_model_numbers(history):
         assert cloud_workbook.analyze(None, "核对", [[sheet]])["calls"] == 1
 
 
-def verify_agent_scope(actual, changed):
+def verify_agent_scope(actual):
     task = agent_review.task(actual)
     examples = task["metrics"]["gmv"]["example_deltas"]
     assert set(examples[0]) == {"bucket", "reported", "expected", "difference", "status", "severity"}
@@ -729,7 +724,8 @@ def verify_agent_scope(actual, changed):
         row["severity"] = "提示"
     hints = agent_review.task(legacy)
     assert hints["metrics"]["gmv"]["hint_count"] == 6 and not hints["metrics"]["gmv"]["example_deltas"]
-    confirmed = agent_review.task(changed)
+    confirmed = agent_review.task(actual)
+    confirmed["evidence"].append({"metric":"gmv", "id":"gmv-rule-1", "state":"已确认", "title":"运费差异"})
     def validate(payload, keys, **extra):
         item = {"metric": "gmv", "assessment": "已核实运费处理不同", "next_check": "核对运费",
                 "evidence_ids": keys, **extra}
@@ -788,7 +784,7 @@ def verify_agent_decisions(base, actual, history):
 
 def verify(path, history):
     with ThreadingHTTPServer(("127.0.0.1", 0), Dashboard) as server:
-        server.history_path = history
+        server.run_store = server.history_path = history
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         base = f"http://127.0.0.1:{server.server_port}"
@@ -801,44 +797,30 @@ def verify(path, history):
             assert imported["rules"]["gmv"]["refund_cutoff"] == "month_end"
             payload = {"path": path, "months": imported["period"]["report"], "confirmed_fields": imported["rules"], "rules": imported["rules"], "version": imported["version"]}
             try:
-                fetch(base, "/api/run", {**payload, "version": "stale", "mode": "excel"})
+                fetch(base, "/api/run", {**payload, "version": "stale", "mode": "excel", "baseline_type": "history"})
             except HTTPError as error:
                 assert error.code == 400
             else:
                 raise AssertionError("Stale workbook confirmation was accepted")
 
-            actual = fetch(base, "/api/run", {**payload, "mode": "excel"})
+            actual = fetch(base, "/api/run", {**payload, "mode": "excel", "baseline_type": "history"})
             statuses = Counter(row["status"] for metric in actual["metrics"].values() for row in metric["rows"])
             assert statuses == {"数值偏差": 26, "重算缺行": 3}
             assert {risk["count"] for risk in actual["risks"]} == {6, 14, 445}
-            assert all(not metric["conflict"] and metric["actual_sql"] is None for metric in actual["metrics"].values())
-
-            baseline = fetch(base, "/api/run", {**payload, "mode": "simulation_base"})
-            assert sum(len(metric["rows"]) for metric in baseline["metrics"].values()) == 26
-            assert all(row["status"] == "通过" for metric in baseline["metrics"].values() for row in metric["rows"])
-            changed = fetch(base, "/api/run", {**payload, "mode": "simulation_changed"})
-            assert changed["baseline"] == baseline["id"]
-            assert len(changed["drift"]) == 9
-            assert changed["metrics"]["gmv"]["conflict"][0]["field"] == "include_shipping"
-            conversion = changed["metrics"]["conversion"]
-            assert conversion["conflict"][0]["field"] == "deduplicate"
-            assert all(row["status"] == "通过" for row in conversion["rows"])
-            units = changed["metrics"]["units"]
-            assert units["overrides"] and not units["conflict"] and units["sql"] == units["actual_sql"]
-            assert fetch(base, f'/api/history/{changed["id"]}') == changed
-            assert fetch(base, "/api/history")[0]["id"] == changed["id"]
+            assert fetch(base, f'/api/history/{actual["id"]}') == actual
+            assert fetch(base, "/api/history")[0]["id"] == actual["id"]
             reimported = fetch(base, "/api/import", {"path": path})
             assert set(reimported["saved"]) == set(audit.METRICS)
             assert "Codex" in fetch(base, "/app.js") and "08_品类基线" in imported["prompt"]
-            verify_custom_baseline(base, payload, baseline, history, changed["id"])
+            verify_custom_baseline(base, payload, actual, history, actual["id"])
             verify_cloud(base, verify_flexible_input(base, history), history)
             verify_unmapped_workbook(base, history)
             verify_thresholds(path, history, actual)
-            verify_drilldowns(base, payload, actual, changed)
+            verify_drilldowns(base, payload, actual)
             verify_verdicts(base, payload, actual, history)
             verify_drift(path, history)
             verify_definition_checks(base, path, history)
-            verify_agent_scope(actual, changed)
+            verify_agent_scope(actual)
             verify_model_numbers(history)
             verify_agent_decisions(base, actual, history)
             verify_cloud_workbook(base, path, history)
@@ -862,8 +844,7 @@ def verify(path, history):
                 continue
             raise AssertionError(f"Query should be rejected: {forbidden}")
 
-    print(audit.encode({"runs": [actual["id"], baseline["id"], changed["id"]], "workbook_statuses": statuses,
-                        "baseline_pass": 26, "changed_drift": len(changed["drift"])}))
+    print(audit.encode({"run": actual["id"], "workbook_statuses": statuses}))
 
 
 if __name__ == "__main__":

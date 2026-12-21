@@ -42,8 +42,11 @@ def upload(server, headers, stream):
 def digest(paths, hash_file=file_digest):
     values = []
     for path in paths:
-        with path.open("rb") as f:
-            values.append(hash_file(f, "sha256").digest())
+        try:
+            with path.open("rb") as f:
+                values.append(hash_file(f, "sha256").digest())
+        except OSError as error:
+            raise ValueError(f"文件读取失败「{path.name}」。请检查文件是否存在、被占用或无权限。") from error
     if len(values) == 1:
         return values[0]
     return bytes.fromhex(audit.fingerprint([v.hex() for v in values]))

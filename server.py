@@ -5,14 +5,16 @@ import logging
 import datasets
 from contextlib import closing, ExitStack
 from datetime import datetime, timezone
-from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
+from run_comparison import compare_runs, attach_verdicts, historical_baseline, detect_drift, business_sql_changes
 from errno import EADDRINUSE
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 from pathlib import Path
 import socket
 import sqlite3
+import sys
 from threading import Lock, Thread
+import traceback
 from hashlib import file_digest
 from urllib.error import HTTPError, URLError
 from urllib.parse import urlsplit
@@ -21,8 +23,9 @@ import webbrowser
 from zipfile import BadZipFile
 
 import audit
+import audit_summary
 import baselines
-from history_store import connect as get_db, cleanup
+from history_store import connect as get_db, SessionHistory
 import definition_checks
 import report_md
 import agent_adapters
@@ -38,8 +41,10 @@ from openpyxl.utils.exceptions import InvalidFileException
 
 
 ROOT = Path(__file__).resolve().parent
+ISSUE_PREVIEW_LIMIT = 200
 STATIC_PATHS = {
     "/": ("index.html", "text/html; charset=utf-8"),
+    "/report.js": ("report.js", "text/javascript; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
 }
@@ -48,7 +53,7 @@ STATIC = {route: ((ROOT / "web" / file).read_bytes(), kind)
 APP_BUILD = audit.fingerprint([
     *(body.hex() for body, _ in STATIC.values()),
     *((ROOT / file).read_bytes().hex() for file in (
-        "server.py", "datasets.py", "history_store.py", "baselines.py", "audit.py", "metrics.json", "metric_registry.py", "metric_drafts.py", "definition_checks.py", "report_md.py", "workbook_layout.py", "agent_review.py",
+        "server.py", "diagnostics.py", "audit_summary.py", "run_comparison.py", "datasets.py", "history_store.py", "baselines.py", "audit.py", "metrics.json", "metric_registry.py", "metric_drafts.py", "definition_checks.py", "report_md.py", "workbook_layout.py", "agent_review.py",
         "agent_adapters.py", "model_numbers.py", "cloud_profiles.py", "cloud_workbook.py", "evidence.py", "excel_export.py", "model.py", "workbook_reader.py", "workbook_profile.py",
     )),
 ])
@@ -138,8 +143,16 @@ class WorkbookCache:
 
 
 class DashboardServer(ThreadingHTTPServer):
+    def __init__(self, address, handler, *, shared=None):
+        self.run_store = shared.run_store if shared else SessionHistory()
+        self.baseline_session = shared.baseline_session if shared else baselines.Session()
+        self.owns_session = shared is None
+        super().__init__(address, handler)
+
     def server_close(self):
         super().server_close()
+        if self.owns_session:
+            self.run_store.close()
         if hasattr(self, "upload_dir"):
             self.upload_dir.cleanup()
 
@@ -165,66 +178,6 @@ def save_verdict(path, run, payload):
             verdict=excluded.verdict, note=excluded.note, created=excluded.created""",
             (run["id"], metric, bucket, verdict, note.strip(), created))
     return {"run_id": run["id"], "verdict": verdict, "note": note.strip(), "created": created}
-
-
-def comparable_retest(original, current, metric):
-    before, after = baselines.definitions(original).get(metric, {}), baselines.definitions(current).get(metric, {})
-    return (baselines.same_version(before, after)
-            and original.get("months") == current.get("months")
-            and original.get("isolation", {}).get("conditions", []) == current.get("isolation", {}).get("conditions", []))
-
-
-def attach_verdicts(db, run):
-    # Overlay annotations after serialization so they never become part of a run snapshot.
-    rows = {(metric, row["bucket"]): row for metric, result in run["metrics"].items()
-            for row in result.get("rows", [])}
-    pending = {}
-    for item in db.execute("""SELECT v.*, r.result FROM human_verdicts v JOIN runs r ON r.id=v.run_id
-            WHERE v.run_id<=? AND (v.run_id=? OR
-            (r.mode=? AND json_extract(r.result,'$.workbook_key')=?)) ORDER BY v.run_id DESC""",
-            (run["id"], run["id"], run["mode"], run.get("workbook_key"))):
-        key = metric, bucket = item["metric"], item["bucket"]
-        row = rows.get(key)
-        if item["run_id"] != run["id"] and item["verdict"] == "已修复" and run["created"] > item["created"]:
-            earlier = json.loads(item["result"])
-            if metric in run["rules"] and earlier.get("months") == run.get("months"):
-                changed = not comparable_retest(earlier, run, metric)
-                if not row or changed or row["status"] in ("报表缺行", "重算缺行"):
-                    run.setdefault("unverifiable", []).append({"original": item["run_id"], "metric": metric,
-                        "bucket": bucket, "status": "无法复验", "reason": "口径或隔离条件变化" if changed else "缺少可核对的分组"})
-                    continue
-        if row is None:
-            continue
-        own = item["run_id"] == run["id"]
-        if not own and (run["created"] <= item["created"] or not comparable_retest(json.loads(item["result"]), run, metric)):
-            continue
-        field = "judgment" if own else "previous_judgment"
-        row.setdefault(field, {k: item[k] for k in ("run_id", "verdict", "note", "created")})
-        if item["verdict"] != "已修复" or "retest" in row:
-            continue
-        if own:
-            row["retest"] = {"original": run["id"], "status": "待复验", "run_id": None}
-            pending[key] = (row, item["created"])
-        else:
-            row["retest"] = {"original": item["run_id"], "run_id": run["id"],
-                             "status": "已复验" if row["status"] == "通过" else "复验未通过"}
-    if pending:
-        for saved in db.execute("""SELECT id,created,result FROM runs WHERE id>? AND mode=?
-                AND json_extract(result,'$.workbook_key')=? ORDER BY id DESC""",
-                (run["id"], run["mode"], run.get("workbook_key"))):
-            later = json.loads(saved["result"])
-            for metric, bucket in list(pending):
-                row, marked = pending[metric, bucket]
-                if saved["created"] <= marked or metric not in later["rules"] or later.get("months") != run.get("months"):
-                    continue
-                found = next((r for r in later["metrics"][metric].get("rows", []) if r["bucket"] == bucket), None)
-                comparable = comparable_retest(run, later, metric) and found and found["status"] not in ("报表缺行", "重算缺行")
-                status = ("已复验" if found["status"] == "通过" else "复验未通过") if comparable else "无法复验"
-                row["retest"].update(run_id=saved["id"], status=status)
-                del pending[metric, bucket]
-            if not pending:
-                break
-    run["conclusion"] = report_md.conclusion(run)
 
 
 def import_quality(path, book, record):
@@ -257,136 +210,10 @@ def last_file(path, new_path=None):
     return row["value"] if row else ""
 
 
-def rule_changes(old, current, metric):
-    before, after = old["rules"][metric], current["rules"][metric]
-    changes = []
-    for key in audit.DEFINITIONS[metric]["rule_fields"]:
-        left, right = before.get(key), after.get(key)
-        if key == "states" and isinstance(left, list) and isinstance(right, list):
-            left, right = sorted(set(left)), sorted(set(right))
-        if left != right:
-            changes.append({"field": key, "before": left, "after": right})
-    a = old["metrics"][metric].get("evidence", {})
-    b = current["metrics"][metric].get("evidence", {})
-    for key in sorted(a.keys() | b.keys()):
-        if a.get(key, {}).get("text") != b.get(key, {}).get("text"):
-            changes.append({"document": key, "before": a.get(key, {}).get("text"),
-                            "after": b.get(key, {}).get("text")})
-    return changes
-
-
-def historical_baseline(db, current, mode):
-    # A group absent from the most recent snapshot can still have an older observation.
-    pending = {metric: {row["bucket"] for row in current["metrics"][metric].get("rows", [])}
-               for metric in current["rules"]}
-    previous = {}
-    ids = []
-    current["rule_changes"] = []
-    links = current["group_baselines"] = {k: {} for k in current["rules"]}
-    inspected = set()
-    for saved in db.execute("""SELECT id, result FROM runs WHERE mode=? AND name=?
-                               ORDER BY id DESC""", (mode, current["name"])):
-        if not any(pending.values()):
-            break
-        old_run = json.loads(saved["result"])
-        if old_run.get("workbook_key"):
-            if old_run["workbook_key"] != current.get("workbook_key"):
-                continue
-        elif old_run["source_hash"] != current["source_hash"]:
-            continue
-        metrics = old_run["metrics"]
-        for metric, wanted in pending.items():
-            if not wanted:
-                continue
-            old = metrics.get(metric, {})
-            if not old.get("rows") or metric not in old_run["rules"]:
-                continue
-            changes = rule_changes(old_run, current, metric)
-            if metric not in inspected:
-                inspected.add(metric)
-                current["rule_changes"].extend({"metric": metric, "baseline_id": saved["id"], **change}
-                                               for change in changes)
-            reason = baselines.mismatch(old_run, current, metric, history=True)
-            if changes or reason:
-                for bucket in wanted:
-                    links[metric].setdefault(bucket, {"source": f"自动历史 #{saved['id']}",
-                        "reason": reason or "口径变更，不参与数值漂移比较。"})
-                continue
-            for row in old.get("rows", []):
-                if row["bucket"] not in wanted:
-                    continue
-                # A missing recomputation still leaves an observed report value and status to compare.
-                if row["reported"] is None or row["status"] == "数值格式错误":
-                    links[metric].setdefault(row["bucket"], {"source": f"自动历史 #{saved['id']}",
-                        "reason": "无基线" if row["status"] == "报表缺行" else "不可比，基线" + row["status"]})
-                    continue
-                wanted.remove(row["bucket"])
-                links[metric][row["bucket"]] = {"source": f"自动历史 #{saved['id']}", "reason": "",
-                    "version": baselines.definitions(old_run)[metric]["version"], "reported": row["reported"]}
-                if not ids or ids[-1] != saved["id"]:
-                    ids.append(saved["id"])
-                if metric not in previous:
-                    previous[metric] = {"rows": [], "actual_sql": old.get("actual_sql"),
-                                        "conflict": old.get("conflict", []), "id": saved["id"]}
-                previous[metric]["rows"].append({**row, "baseline_id": saved["id"]})
-    for metric, groups in pending.items():
-        for bucket in groups:
-            links[metric].setdefault(bucket, {"source": "自动历史", "reason": "无基线"})
-    current["baseline_ids"] = ids
-    current["baseline"] = ids[0] if ids else None
-    current["uncompared_groups"] = {key: sorted(values) for key, values in pending.items() if values}
-    return {"metrics": previous}
-
-
-def comparable_value(metric, value):
-    if value is None:
-        return None
-    precision = audit.DEFINITIONS[metric]["precision"]
-    number = Decimal(str(value))
-    try:
-        return number.quantize(Decimal(1).scaleb(-precision), rounding=ROUND_HALF_UP) if precision else number
-    except InvalidOperation:
-        return number
-
-
-def detect_drift(previous, current, *, explicit=False):
-    drift = []
-    for metric, now in current["metrics"].items():
-        before = previous["metrics"].get(metric, {})
-        if "rows" not in before or "rows" not in now:
-            continue
-        old_rows = {row["bucket"]: row for row in before["rows"]}
-        new_rows = {row["bucket"]: row for row in now["rows"]}
-        keys = old_rows.keys() | new_rows.keys() if explicit else old_rows.keys() & new_rows.keys()
-        for bucket in sorted(keys):
-            old = old_rows.get(bucket, {})
-            new = new_rows.get(bucket, {})
-            first = (old.get("status", "无分组"), old.get("difference"))
-            second = (new.get("status", "无分组"), new.get("difference"))
-            changed = comparable_value(metric, old.get("expected")) != comparable_value(metric, new.get("expected"))
-            delta_changed = comparable_value(metric, first[1]) != comparable_value(metric, second[1])
-            if first[0] != second[0] or delta_changed or changed:
-                drift.append({"metric": metric, "bucket": bucket, "before": first[0], "after": second[0],
-                              "baseline_id": old.get("baseline_id", previous.get("id")),
-                              "before_expected": old.get("expected"), "after_expected": new.get("expected"),
-                              "before_delta": first[1], "after_delta": second[1],
-                              "before_reported": old.get("reported"), "after_reported": new.get("reported"),
-                              "reason": "同一口径的分组重算值发生变化。" if changed and old and new else
-                              new.get("reason") or old.get("reason") or "报表分组或对账状态发生变化。"})
-        if before.get("actual_sql") and now.get("actual_sql") and before["conflict"] != now["conflict"]:
-            drift.append({"metric": metric, "bucket": "报表逻辑",
-                          "baseline_id": before.get("id", previous.get("id")),
-                          "before": "有口径冲突" if before["conflict"] else "规则一致",
-                          "after": "有口径冲突" if now["conflict"] else "规则一致",
-                          "before_delta": None, "after_delta": None,
-                          "reason": "报表 SQL 中的规则发生变化，具体字段见指标下的口径冲突。"})
-    return drift
-
-
 def insert_run(db, result):
-    result["checks"] = report_md.findings(result)
+    result["checks"] = audit_summary.findings(result)
     for change in result.get("rule_changes", []):
-        change["description"] = report_md.change_text(change)
+        change["description"] = audit_summary.change_text(change)
     result["created"] = datetime.now(timezone.utc).isoformat(timespec="microseconds")
     cursor = db.execute(
         """INSERT INTO runs (created, name, mode, source_hash, rule_hash, engine, result)
@@ -398,27 +225,7 @@ def insert_run(db, result):
     return result["id"]
 
 
-def business_sql_changes(db, result):
-    # A submitted query can change even when the numerical baseline is unavailable.
-    for metric, details in result["metrics"].items():
-        current = details.get("sql_checks", {}).get("business", {}).get("fingerprint")
-        if not current:
-            continue
-        previous = db.execute("""SELECT id, json_extract(result, ?) AS fingerprint FROM runs
-            WHERE mode=? AND name=? AND fingerprint IS NOT NULL AND
-              (json_extract(result, '$.workbook_key')=? OR
-               (json_extract(result, '$.workbook_key') IS NULL AND source_hash=?))
-            ORDER BY id DESC LIMIT 1""", (f"$.metrics.{metric}.sql_checks.business.fingerprint",
-            result["mode"], result["name"], result.get("workbook_key"), result["source_hash"])).fetchone()
-        if previous and previous["fingerprint"] != current:
-            yield {"metric": metric, "kind": "business_sql", "bucket": "业务 SQL 已变更",
-                   "baseline_id": previous["id"], "before": previous["fingerprint"], "after": current,
-                   "before_delta": None, "after_delta": None,
-                   "reason": "业务 SQL 已变更，仅表示查询文本发生变化。原文仅存本机。"}
-
-
 def save_run(path, result, custom=None, *, report_sql=None, choice=None):
-    baseline_mode = "simulation_base" if result["mode"] == "simulation_changed" else result["mode"]
     with closing(get_db(path)) as db, db:
         db.execute("BEGIN IMMEDIATE")
         if custom is not None:
@@ -435,7 +242,7 @@ def save_run(path, result, custom=None, *, report_sql=None, choice=None):
             result["baseline_name"] = reference.get("name", baselines.TYPES[kind])
             previous = baselines.link(result, reference, kind)
         else:
-            previous = historical_baseline(db, result, baseline_mode)
+            previous = historical_baseline(db, result, result["mode"])
         # The original path-only client also lists group additions/removals as status changes.
         legacy = bool(custom and custom.get("legacy_file_selection"))
         if legacy:
@@ -459,9 +266,12 @@ def save_run(path, result, custom=None, *, report_sql=None, choice=None):
 def get_history(path, run_id=None):
     with closing(get_db(path)) as db:
         if run_id is None:
-            return [dict(row) for row in db.execute(
-                "SELECT id, created, name, mode, engine FROM runs ORDER BY id DESC LIMIT 100"
-            )]
+            rows = db.execute("""SELECT id, created, name, mode, engine,
+                json_extract(result,'$.comparison_key') AS comparison_key,
+                json_extract(result,'$.months') AS months, json_extract(result,'$.isolation') AS isolation
+                FROM runs ORDER BY id DESC""")
+            return [{**dict(row), "months": json.loads(row["months"] or "[]"),
+                     "isolation": json.loads(row["isolation"] or "{}")} for row in rows]
         row = db.execute("SELECT result FROM runs WHERE id = ?", (run_id,)).fetchone()
         if row is None:
             raise ValueError("没有这条运行记录。")
@@ -483,10 +293,10 @@ def get_history(path, run_id=None):
     return result
 
 
-def check_exploration(history, run_id, workbook):
+def check_exploration(runs, run_id, workbook):
     if type(run_id) is not int:
         raise ValueError("请从原诊断报告重新进入数据探索。")
-    run = get_history(history, run_id)
+    run = get_history(runs, run_id)
     if (run.get("workbook_key") != audit.fingerprint(workbook["path"].casefold())
             or run.get("source_hash") != workbook["source_hash"]
             or ("reports_hash" in run and run["reports_hash"] != audit.fingerprint(workbook["reports"]))):
@@ -553,11 +363,13 @@ class Dashboard(BaseHTTPRequestHandler):
             if path in STATIC:
                 body, kind = STATIC[path]
                 self.send_content(body, kind)
+            elif path == "/favicon.ico":
+                self.send_content(b"", "image/x-icon", 204)
             elif path == "/api/config":
                 providers = agent_adapters.describe()
                 self.send_json({"model": model.configured(), "labels": LABELS, "local_agent": bool(providers),
                                 "metrics": DISPLAY, "fields": audit.FIELDS,
-                                "agents": providers, "last_path": last_file(self.server.history_path),
+                                "agents": providers, "last_path": last_file(self.server.run_store),
                                 "instance_id": instance_id(self.server.history_path)})
             elif path == "/api/metrics":
                 self.send_json(metric_drafts.catalog())
@@ -567,20 +379,20 @@ class Dashboard(BaseHTTPRequestHandler):
                 with closing(get_db(self.server.history_path)) as db:
                     self.send_json(baselines.snapshots(db))
             elif path == "/api/history":
-                self.send_json(get_history(self.server.history_path))
+                self.send_json(get_history(self.server.run_store))
             elif path.startswith("/api/markdown/") and path.rsplit("/", 1)[-1].isdigit():
-                run = get_history(self.server.history_path, int(path.rsplit("/", 1)[-1]))
-                review = agent_review.review_state(self.server.history_path, run)
+                run = get_history(self.server.run_store, int(path.rsplit("/", 1)[-1]))
+                review = agent_review.review_state(self.server.run_store, run)
                 self.send_content(report_md.render(run, review, f"http://127.0.0.1:{self.server.server_port}").encode("utf-8"), "text/markdown; charset=utf-8",
                                   filename=f"audit-{run['id']}.md")
             elif path.startswith("/api/history/") and path.rsplit("/", 1)[-1].isdigit():
-                self.send_json(get_history(self.server.history_path, int(path.rsplit("/", 1)[-1])))
+                self.send_json(get_history(self.server.run_store, int(path.rsplit("/", 1)[-1])))
             elif path.startswith("/api/agent/") and path.rsplit("/", 1)[-1].isdigit():
-                run = get_history(self.server.history_path, int(path.rsplit("/", 1)[-1]))
+                run = get_history(self.server.run_store, int(path.rsplit("/", 1)[-1]))
                 if path.startswith("/api/agent/task/"):
                     self.send_json({"prompt": agent_review.INSTRUCTION + "\n\n" + audit.encode(agent_review.task(run))})
                 elif path.startswith("/api/agent/status/"):
-                    state = agent_review.review_state(self.server.history_path, run)
+                    state = agent_review.review_state(self.server.run_store, run)
                     if state["status"] == "done":
                         state["evidence_states"] = {item["id"]: item["state"] for item in agent_review.task(run)["evidence"]}
                     self.send_json(state)
@@ -607,7 +419,7 @@ class Dashboard(BaseHTTPRequestHandler):
         paths = datasets.source_paths(book["path"])
         uploads = getattr(self.server, "upload_dir", None)
         book["uploaded"] = bool(uploads and any(p.is_relative_to(uploads.name) for p in paths))
-        if datasets.requires_preview(paths) and payload.get("preview_digest") != book["file_digest"]:
+        if (datasets.requires_preview(paths) or payload.get("preview_digest")) and payload.get("preview_digest") != book["file_digest"]:
             raise ValueError("请先预览并确认文件、编码与分隔符。如文件已变化，请重新预览。")
         return book
 
@@ -629,13 +441,16 @@ class Dashboard(BaseHTTPRequestHandler):
             if not isinstance(payload, dict):
                 raise ValueError("请求内容格式有误。")
             history = self.server.history_path
-            if self.path == "/api/history/cleanup":
-                self.send_json(cleanup(history, payload.get("keep"), payload.get("confirm", False)))
+            runs = self.server.run_store
+            if self.path == "/api/history/compare":
+                with closing(get_db(runs)) as db:
+                    comparison = compare_runs(db, payload.get("run_ids"))
+                self.send_json(comparison)
                 return
             if self.path == "/api/baselines/export" and "run_id" in payload:
                 if type(payload["run_id"]) is not int:
                     raise ValueError("请选择已完成的运行。")
-                result = get_history(history, payload["run_id"])
+                result = get_history(runs, payload["run_id"])
                 if any(baselines.missing(result, k) for k in result["rules"]):
                     raise ValueError("历史记录缺少口径证据，无法导出基线。")
                 with closing(get_db(history)) as db, db:
@@ -645,7 +460,7 @@ class Dashboard(BaseHTTPRequestHandler):
             if self.path == "/api/baselines/freeze":
                 if type(payload.get("run_id")) is not int:
                     raise ValueError("请选择要冻结的运行。")
-                run = get_history(history, payload["run_id"])
+                run = get_history(runs, payload["run_id"])
                 with closing(get_db(history)) as db, db:
                     frozen = baselines.freeze(db, run, payload)
                 self.send_json(frozen)
@@ -696,7 +511,7 @@ class Dashboard(BaseHTTPRequestHandler):
             if self.path in ("/api/cloud/preview", "/api/cloud/analyze"):
                 if self.path == "/api/cloud/preview" and "explore_run" in payload:
                     current = self.load_input(payload)
-                    check_exploration(history, payload["explore_run"], current)
+                    check_exploration(runs, payload["explore_run"], current)
                 self.send_json(cloud_workbook.process(payload, send=self.path == "/api/cloud/analyze"))
                 return
             if self.path == "/api/files/preview":
@@ -732,18 +547,22 @@ class Dashboard(BaseHTTPRequestHandler):
             if previous_digest and previous_digest != workbook["file_digest"]:
                 raise ValueError("复用映射时文件已变化，请重新导入。")
             definition_checks.supplement(workbook, payload.get("document", ""), audit.DEFINITIONS)
-            enabled = self.path in {"/api/run", "/api/import"} and payload.get("model") is True
+            baseline_path = payload.get("baseline_path")
+            kind = payload.get("baseline_type", "external" if baseline_path else "history")
+            if kind == "recompute":
+                kind = "cloud"
+            enabled = (self.path == "/api/import" or (self.path == "/api/run" and kind != "cloud")) and payload.get("model") is True
             cloud = agent_adapters.cloud_settings(payload["cloud"]) if enabled and "cloud" in payload else None
             if enabled and not cloud and not model.configured():
                 raise ValueError("请先配置模型，或取消使用模型。")
             if self.path == "/api/import":
                 if "explore_run" in payload:
-                    check_exploration(history, payload["explore_run"], workbook)
+                    check_exploration(runs, payload["explore_run"], workbook)
                 if payload.get("save_mapping") is True and isinstance(payload.get("mapping"), dict):
                     datasets.save_plan(history, workbook)
                     plan_status = "已保存映射。换月后会核对文件名和表头。"
-                quality = import_quality(history, workbook, True)
-                saved = saved_rules(self.server.history_path, workbook)
+                quality = import_quality(runs, workbook, True)
+                saved = saved_rules(self.server.run_store, workbook)
                 draft_warning = ""
                 rules = audit.proposals(workbook)
                 if enabled and saved.keys() != audit.BUILTINS:
@@ -780,48 +599,80 @@ class Dashboard(BaseHTTPRequestHandler):
             if not isinstance(payload.get("rules"), dict):
                 raise ValueError("请提交已确认的口径。")
             mode = payload.get("mode")
-            if mode not in {"excel", "simulation_base", "simulation_changed"}:
+            if self.path == "/api/baselines/export" or (self.path == "/api/baselines/preview" and kind == "cloud"):
+                mode = "source"
+                payload["mode"] = mode
+                kind = "cloud"
+            if mode != "excel" and not (mode == "source" and self.path != "/api/run"):
                 raise ValueError("请选择一个当前报表。")
             original_hash = audit.fingerprint(workbook["reports"])
             workbook = audit.prepare_run(workbook, payload)
             active = audit.active_rules(workbook, payload["rules"])
+            session = vars(self.server).setdefault("baseline_session", baselines.Session())
             if self.path == "/api/issues":
                 issues = audit.row_issues(workbook, active, mode)
-                groups = {}
+                groups, group_rows, row_ids = {}, {}, {}
                 for issue in issues:
                     name = issue["condition"]
                     groups[name] = groups.get(name, 0) + 1
-                self.send_json({"issues": issues[:200], "total": len(issues), "groups": groups})
+                    # A row can match multiple conditions. IDs are local to this preview.
+                    row_id = row_ids.setdefault((issue["sheet"], issue["row"]), len(row_ids))
+                    group_rows.setdefault(name, set()).add(row_id)
+                visible = [{**i, "row_id": row_ids[i["sheet"], i["row"]]} for i in issues[:ISSUE_PREVIEW_LIMIT]]
+                cached = False
+                if payload.get("baseline_profile_id"):
+                    keys = session.keys(workbook, payload["version"], payload["baseline_profile_id"], active)
+                    cached = session.covers(history, keys)
+                self.send_json({"issues": visible, "total": len(issues), "groups": groups,
+                                "group_rows": {k: len(rows) for k, rows in group_rows.items()},
+                                "group_row_ids": {k: sorted(rows) for k, rows in group_rows.items()},
+                                "baseline_cached": cached})
                 return
-            workbook["quality"] = import_quality(history, workbook, False)
+            workbook["quality"] = import_quality(runs, workbook, False)
             preview = self.path == "/api/baselines/preview"
-            if self.path == "/api/baselines/export":
-                computed = audit.run_audit(workbook, payload["rules"], "simulation_base",
-                                           isolate=payload.get("isolate"), preview=True)
-                with closing(get_db(history)) as db, db:
-                    exported = baselines.export(db, getattr(self.server, "reports_dir", ROOT / "reports"), computed)
-                self.send_json(exported)
-                return
-            baseline_path = payload.get("baseline_path")
-            kind = payload.get("baseline_type", "external" if baseline_path else "history")
             if not isinstance(kind, str) or kind not in baselines.TYPES:
                 raise ValueError("请选择支持的基线来源。")
             if kind == "external" and (not isinstance(baseline_path, str) or not baseline_path.strip()):
                 raise ValueError("请填写自选基线 Excel 的完整路径。")
             if kind == "business" and (mode != "excel" or not payload.get("report_sql")):
                 raise ValueError("请选择 Excel 业务方报表并填写业务 SQL。")
+            exporting = self.path == "/api/baselines/export"
+            baseline_query = None
+            if kind == "cloud":
+                profile_id, settings = baselines.settings(history, payload.get("baseline_profile_id"))
+                keys = session.keys(workbook, payload["version"], profile_id, active)
+                baseline_query = session.generator(history, settings, keys, payload.get("baseline_cache_only") is True)
             generator = model.sql_generator(workbook, cloud) if enabled else None
             top_n = payload.get("top_n", 20)
             outputs = {}
             result = audit.run_audit(workbook, payload["rules"], mode, generator, top_n=top_n,
-                                     report_sql=payload.get("report_sql"), isolate=payload.get("isolate"),
-                                     business_values=outputs if kind == "business" else None, preview=preview)
+                                     report_sql=None if exporting else payload.get("report_sql"), isolate=payload.get("isolate"),
+                                     business_values=outputs if kind == "business" else None, preview=preview or exporting,
+                                     baseline_query=baseline_query,
+                                     allow_missing_report=kind == "external")
             result["reports_hash"] = original_hash
+            result["comparison_key"] = audit.fingerprint([workbook["name"].casefold(), workbook["file_digest"]])
+            result["mapping_hash"] = audit.fingerprint(workbook["layout"])
+            result["session_id"] = getattr(runs, "identity", None)
             result["dataset"] = datasets.requires_preview(datasets.source_paths(workbook["path"]))
-            if mode != "excel":
-                result["simulated_hash"] = audit.fingerprint({
-                    key: [(r["bucket"], r["reported"]) for r in metric.get("rows", [])]
-                    for key, metric in result["metrics"].items()})
+            snapshots = {k: m["cloud_baseline"] for k, m in result["metrics"].items() if "cloud_baseline" in m}
+            if snapshots:
+                reused = sum(m["reused"] for m in snapshots.values())
+                usage = ("沿用检查结果，未调用 API" if reused == len(snapshots) else
+                         f"新生成 {len(snapshots) - reused} 项，沿用 {reused} 项" if reused else "首次生成检查结果")
+                differences = sum(len(m["findings"]) for m in snapshots.values())
+                if differences:
+                    usage += f" · 口径可复现性差异 {differences} 组"
+                scopes = {k: m["isolation"] for k, m in snapshots.items()}
+                scope = "，".join(f"{LABELS[k]}首次检查隔离 {v['count']} 行" for k, v in scopes.items())
+                result["cloud_origin"] = {"model": settings[1], "digest": workbook["file_digest"],
+                                          "usage": usage, "scope": scope, "isolation": scopes}
+                result["engine"] = settings[1] + " · " + usage
+            if exporting:
+                with closing(get_db(history)) as db, db:
+                    exported = baselines.export(db, getattr(self.server, "reports_dir", ROOT / "reports"), result)
+                self.send_json(exported)
+                return
             custom = reference = None
             if kind == "external":
                 checksum = baselines.digest(baseline_path)
@@ -836,35 +687,52 @@ class Dashboard(BaseHTTPRequestHandler):
                     for token in (i["condition"], i["condition"] + " · " + i["cell"])}
                 custom = audit.run_audit(baseline, payload["rules"], "custom_base", reference=result,
                                          top_n=top_n, isolate=sorted(source_conditions), preview=preview)
-                custom["baseline_origin"] = baselines.TYPES["recompute" if origin else "external"]
+                # Older exports have no record of a model call.
+                if origin:
+                    kind = "cloud" if origin.get("cloud_origin") else "recompute"
+                custom["baseline_origin"] = baselines.EXPORTED_MODEL_SOURCE if kind == "cloud" else baselines.TYPES[kind]
                 custom["legacy_file_selection"] = "baseline_type" not in payload
                 custom["file_digest"] = checksum
                 custom["report_months"] = origin["months"] if origin else baseline["baseline_months"]
                 reference = {**custom, "months": baseline["baseline_months"]}
                 if origin:
-                    kind = "recompute"
                     reference.update(months=origin["months"], metric_snapshot=origin["metric_snapshot"])
             elif kind == "snapshot":
                 with closing(get_db(history)) as db:
                     reference = baselines.snapshot(db, payload.get("snapshot_id"))
+                if reference.get("session_id") != result["session_id"]:
+                    reference["id"] = None
             elif kind != "history":
-                reference = baselines.local_reference(result, kind, outputs)
+                reference = baselines.computed_reference(result, kind, outputs)
             if preview:
                 if not reference:
                     raise ValueError("自动历史按分组匹配，运行后查看。")
-                self.send_json(baselines.describe(result, reference, kind))
+                summary = baselines.describe(result, reference, kind)
+                if baseline_query:
+                    summary["values"] = {k: m["cloud_baseline"]["values"] for k, m in result["metrics"].items()
+                                         if m.get("cloud_baseline")}
+                elif custom:
+                    summary["values"] = {k: {r["bucket"]: r["reported"] for r in m.get("rows", [])}
+                                         for k, m in custom["metrics"].items() if m.get("rows")}
+                self.send_json(summary)
                 return
-            self.send_json(save_run(history, result, custom=custom, report_sql=payload.get("report_sql"),
-                                    choice=(kind, reference) if reference else None))
+            result["issues_total"] = len(result["issues"])
+            saved = save_run(runs, result, custom=custom, report_sql=payload.get("report_sql"),
+                             choice=(kind, reference) if reference else None)
+            # History and exports need every issue. Limit only the HTTP response.
+            self.send_json({**saved, "issues": saved["issues"][:ISSUE_PREVIEW_LIMIT]})
         except (ValueError, TypeError, OSError, BadZipFile, InvalidFileException) as error:
             self.send_json({"error": str(error)}, 400)
         except sqlite3.Error as error:
             self.send_json({"error": f"保存运行记录失败：{error}"}, 500)
+        except Exception:
+            print(traceback.format_exc(), file=sys.stderr, end="")
+            self.send_json({"error": "工作台内部错误，详见启动窗口日志。"}, 500)
 
     def report_action(self, payload):
         if not isinstance(payload, dict) or type(payload.get("run_id")) is not int:
             raise ValueError("缺少运行编号。")
-        history = self.server.history_path
+        history = self.server.run_store
         run = get_history(history, payload["run_id"])
         if self.path == "/api/verdict":
             self.send_json(save_verdict(history, run, payload))
@@ -877,10 +745,10 @@ class Dashboard(BaseHTTPRequestHandler):
             provider = payload.get("provider", "cloud")
             cloud = payload.get("cloud")
             if provider == "cloud" and cloud is None:
-                active = next((p for p in cloud_profiles.profiles(history) if p["active"]), None)
+                active = next((p for p in cloud_profiles.profiles(self.server.history_path) if p["active"]), None)
                 if not active:
                     raise ValueError("请先启用全局模型，或在高级选项中选择本次诊断工具。")
-                cloud = cloud_profiles.resolve(history, active)
+                cloud = cloud_profiles.resolve(self.server.history_path, active)
             self.send_json(agent_review.start(history, agent_review.task(run), provider, cloud,
                                               definitions=audit.run_definitions(run)))
         else:
@@ -919,7 +787,7 @@ def main():
         # Old bookmarks and already-open tabs must use the same import API.
         if server.server_port == 8770:
             try:
-                legacy = DashboardServer(("127.0.0.1", 8765), Dashboard)
+                legacy = DashboardServer(("127.0.0.1", 8765), Dashboard, shared=server)
             except OSError as error:
                 print(f"旧入口 8765 不可用，请使用下方地址。{error}", flush=True)
             else:

@@ -13,15 +13,6 @@ def collect(run):
     for metric, spec in run_definitions(run).items():
         result = run["metrics"].get(metric, {})
         rows = result.get("rows", [])
-        wrong = [row["bucket"] for row in rows if row["status"] == "数值偏差"]
-        for index, conflict in enumerate(result.get("conflict", []), 1):
-            title = {"include_shipping": "GMV 运费处理不同", "deduplicate": "会话去重处理不同"}.get(
-                conflict["field"], conflict["field"] + "规则不同")
-            add(metric, f"rule-{index}", "已确认", title, wrong,
-                "已确认口径与模拟报表 SQL 采用不同规则。", result["actual_sql"])
-        if overrides := result.get("overrides"):
-            add(metric, "override", "已确认", "模拟报表直接改值", overrides,
-                " ".join(f"{key}由 {item['before']} 改为 {item['after']}。" for key, item in overrides.items()))
         for index, item in enumerate(result.get("hypotheses", []), 1):
             if item.get("matched"):
                 add(metric, f"trial-{index}", "可复现", item["title"], item["matched"],
@@ -39,3 +30,9 @@ def collect(run):
         if pending:
             add(metric, "pending", "待定位", "需核对取数逻辑", [row["bucket"] for row in pending], spec["evidence_hint"])
     return evidence
+
+
+def for_report(run):
+    """Preserve all references, with the strongest evidence first for each group."""
+    priority = ("已确认", "可复现", "源表证据", "排查线索", "待定位")
+    return sorted(collect(run), key=lambda item: priority.index(item["state"]))

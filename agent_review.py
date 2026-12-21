@@ -76,7 +76,7 @@ def task(run):
                 examples.append({**{f: row.get(f) for f in ("bucket", "reported", "expected", "difference", "status")},
                                  "severity": level})
         checks = list(check_evidence(key, result))
-        if not (examples or hints or checks or result.get("conflict") or any(verdicts.values())):
+        if not (examples or hints or checks or any(verdicts.values())):
             continue
         examples.sort(key=lambda r: abs(Decimal(str(r["difference"]))) if r["difference"] is not None else -1,
                       reverse=True)

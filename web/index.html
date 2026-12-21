@@ -5,6 +5,7 @@
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>指标口径稽核</title>
   <link rel="stylesheet" href="/style.css">
+  <script src="/report.js" defer></script>
   <script src="/app.js" defer></script>
 </head>
 <body>
@@ -14,23 +15,15 @@
       <a class="brand" href="/"><span class="mark" aria-hidden="true"><svg viewBox="0 0 32 32"><path d="M5 25V14h5v11zm8 0V6h5v19zm8 0V10h5v15z"/></svg></span>指标稽核</a>
       <nav aria-label="页面导航">
         <small>工作空间</small>
-        <a href="#workspace" aria-current="location"><i class="icon grid-icon"></i>工作台</a>
-        <a href="#input-section" hidden><i class="icon file-icon"></i>数据与映射</a>
-        <a href="#whole-book" hidden><i class="icon chart-icon"></i>AI 数据探索</a>
-        <a href="#rules-section" hidden><i class="icon tune-icon"></i>确认口径</a>
-        <a href="#history"><i class="icon clock-icon"></i>运行历史</a>
-        <small class="report-nav" hidden>稽核报告</small>
-        <a class="report-nav" href="#results" hidden><i class="icon chart-icon"></i>报告总览</a>
-        <a class="report-nav" href="#audit-detail-heading" hidden><i class="icon rows-icon"></i>对账明细</a>
-        <a class="report-nav" href="#evidence-section" hidden><i class="icon target-icon"></i>偏差证据</a>
-        <a class="report-nav" href="#agent-panel" hidden><i class="icon chat-icon"></i>AI 偏差诊断</a>
+        <button type="button" id="add" disabled><i class="icon plus-icon"></i>新建稽核</button>
+        <a href="#input-section" hidden><i class="icon tune-icon"></i>本次配置</a>
+        <a href="#results" hidden><i class="icon chart-icon"></i>当前报告</a>
+        <button type="button" id="history-expand"><i class="icon clock-icon"></i>运行历史 <span id="history-count"></span></button>
         <small>管理</small>
         <button type="button" id="manage-metrics"><i class="icon rows-icon"></i>指标管理</button>
-        <button type="button" id="new-metric"><i class="icon plus-icon"></i>新增指标</button>
-        <button type="button" id="cloud-settings"><i class="icon cloud-icon"></i>云端模型设置</button>
+        <button type="button" id="cloud-settings"><i class="icon cloud-icon"></i>模型设置</button>
       </nav>
       <div class="rail-bottom">
-        <div id="progress-card" hidden></div>
         <span><i class="icon device-icon"></i>本机工作台</span>
       </div>
     </div>
@@ -40,9 +33,7 @@
       <div><p class="crumb">工作空间 <span>/</span> <span id="screen-name">工作台</span></p>
       <h1>指标口径稽核工作台</h1></div>
       <div class="toolbar">
-        <button type="button" id="global-model" aria-haspopup="dialog" disabled><i class="icon cloud-icon"></i><span>读取模型中…</span><span aria-hidden="true">⌄</span></button>
         <button type="button" id="theme" aria-label="切换深浅配色"><i class="icon moon-icon"></i><span>深色</span></button>
-        <button type="button" id="add" class="primary"><i class="icon plus-icon"></i>添加文件</button>
       </div>
     </section>
     <dialog id="catalog-dialog" aria-labelledby="catalog-title">
@@ -116,7 +107,8 @@
         <label for="path">本机路径（每行一个）</label>
         <textarea id="path" rows="2" placeholder="D:\数据\报表.xlsx" spellcheck="false"></textarea>
         <p>支持 Excel、CSV 与 TSV。多文件和文本表先预览，读入后可按角色指定来源表和列。</p>
-        <div id="file-preview"></div>
+        <label class="check"><input type="checkbox" id="combine-files">多文件共同组成一份数据集（如订单、明细、月报分开存放）。默认逐份独立计算。</label>
+      <div id="file-preview"></div>
         <details id="extra-document"><summary>补充指标文档（可选）</summary>
           <p>支持 UTF-8 的 Markdown 和纯文本。每项用“指标名：说明”或二级标题。同名条目替换工作簿中的定义。</p>
           <input id="doc-file" type="file" accept=".md,.txt" aria-label="选择指标文档">
@@ -134,7 +126,7 @@
           <h2 id="resume-name">导入第一批数据</h2>
           <p id="resume-note">可同时选择多份明细和业务报表。指标文档可以单独提供。</p>
         </div>
-        <button id="resume-open" type="button">选择工作簿</button>
+        <button id="resume-open" class="primary" type="button">选择工作簿</button>
       </div>
       <div class="workflow">
         <article><b>01</b><h3>识别口径</h3><p>查看字段映射与文档原句，确认去重、状态和时间口径。</p></article>
@@ -181,36 +173,45 @@
       <label class="check"><input id="strict-evidence" type="checkbox">无依据即阻断，缺少关键字段依据的指标只记录未完成原因</label>
       <div id="rule-list" class="rule-list"></div>
       <details id="business-panel"><summary>核验业务报表 SQL（可选）</summary>
-        <p>粘贴已适配下方表结构的只读 SQLite 查询，每个分组一行，返回 bucket、value 两列。月份用 YYYY-MM。原文仅存本机 SQLite，请勿粘贴密钥。报告保留指纹及最多 20 组差异样例。</p>
+        <p>粘贴已适配下方表结构的只读 SQLite 查询，每个分组一行，返回 bucket、value 两列。月份用 YYYY-MM。原文仅在本次工作台运行期间保留，请勿粘贴密钥。报告保留指纹及最多 20 组差异样例。</p>
         <details><summary>可查询的表和字段</summary><pre id="sql-schema"></pre></details>
         <div id="business-inputs"></div>
       </details>
-      <div class="baseline-options" id="baseline-options">
+      <details class="baseline-options" id="baseline-options" open><summary>基线设置与导出 · 自动历史</summary>
         <div class="actions">
-          <label>对比基线<select id="baseline-type">
-            <option value="history">自动历史</option><option value="recompute">本次重算</option>
-            <option value="snapshot">已冻结快照</option><option value="external">自选 Excel 文件</option>
-            <option value="business">业务 SQL 结果</option>
+          <label>对比方式<select id="baseline-type">
+            <optgroup label="对比基线">
+              <option value="history">自动历史</option>
+              <option value="snapshot">已冻结快照</option><option value="external">自选基线文件</option>
+              <option value="business">业务 SQL 结果</option>
+            </optgroup>
+            <optgroup label="口径检查">
+              <option value="cloud">口径可复现性检查（模型独立实现）</option>
+            </optgroup>
           </select></label>
-          <button type="button" id="baseline-export">导出重算基线 Excel</button>
           <button type="button" id="baseline-preview">预览所选基线</button>
+          <button type="button" id="baseline-export">导出检查结果 Excel</button>
         </div>
-        <p>重算基线由本工作台按已确认口径生成，非独立第三方结果。导出后自动填入文件路径。</p>
+        <p id="check-note">模型按同一口径独立生成 SQL，工作台逐组核对模型值和本地重算值。两者一致时，首次检查不会因模型实现产生漂移。有差异时，请在报告的「覆盖范围与口径依据」查看详情。该检查不能作为独立业务证据。</p>
+        <p id="cache-note">首次检查每份文件调用一次模型。服务重启后仍可复用结果。切换隔离行后，当前重算值可能与首次检查不同。更改口径后需重新检查。</p>
         <label id="snapshot-field" hidden>已冻结快照<select id="snapshot-id"></select></label>
-        <label id="baseline-fields" hidden>基线 Excel 的本机路径
-          <input id="baseline-path" placeholder="D:\数据\基线.xlsx" spellcheck="false">
-        </label>
+        <div id="baseline-fields"></div>
+        <template id="baseline-picker">
+          <div class="baseline-picker">
+            <label><span>基线 Excel 本机路径</span>
+              <input type="text" placeholder="D:\数据\基线.xlsx" spellcheck="false" autocomplete="off">
+            </label>
+            <input type="file" hidden accept=".xlsx,.xlsm,.xls,.xlsb,.xltx,.xltm">
+            <button type="button">选择基线文件</button>
+          </div>
+        </template>
+        <p>粘贴路径或选择文件后自动切换到自选基线。选择的副本仅暂存于本机，服务退出后清除。月度表需含月份和指标列，品类表需含品类和销量列。</p>
         <div id="baseline-summary" role="status"></div>
-      </div>
+      </details>
+      <p id="batch-note" class="mapping-note" hidden></p>
+      <div id="batch-results" role="status"></div>
       <div class="run-bar">
         <label>每组下钻条数<input id="top-n" type="number" min="1" max="50" value="20" required></label>
-        <label>当前报表
-          <select id="mode">
-            <option value="excel">Excel 业务方报表</option>
-            <option value="simulation_base">内置模拟报表 · 基线</option>
-            <option value="simulation_changed">内置模拟报表 · 变更版</option>
-          </select>
-        </label>
         <button type="button" id="run" class="primary">运行校验</button>
       </div>
       <p class="form-error" id="run-error" role="alert"></p>
@@ -252,23 +253,14 @@
           <button class="primary" type="submit">保存判定</button></div>
       </form>
     </dialog>
-    <section class="panel" id="history">
-      <details id="history-details" open>
-        <summary><strong>运行历史</strong> <span id="history-count"></span></summary>
-        <details><summary>历史保留与清理</summary>
-          <p>默认永久保留。手动清理前会备份，保留有人工标注、复验关联、业务 SQL、Agent 复核或冻结快照的运行。清理可能影响自动历史基线，旧报告中的历史编号可能无法打开。</p>
-          <label>保留最近运行数 <input type="number" id="keep-history" min="1" max="100000" value="100"></label>
-          <button type="button" id="cleanup-history">预览清理</button><p role="status" id="cleanup-note"></p>
-        </details>
-        <div class="history-tools"><button type="button" id="history-expand">放大查看</button></div>
-        <div id="history-compact"><div id="history-list"><p>暂无记录。</p></div></div>
-      </details>
+    <section id="history">
       <dialog id="history-dialog" aria-labelledby="history-dialog-title">
         <div class="section-title">
           <h2 id="history-dialog-title">运行历史</h2>
-          <button type="button" id="history-close">缩回</button>
+          <button type="button" id="history-close">关闭</button>
         </div>
-        <div id="history-large"></div>
+        <p>仅显示本次工作台启动后的记录。刷新页面会保留，关闭工作台服务后清空。需要留存的报告请先下载。</p>
+        <div id="history-large"><div id="history-list"><p>暂无记录。</p></div></div>
       </dialog>
     </section>
   </main>

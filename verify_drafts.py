@@ -66,6 +66,7 @@ def verify_migration(run_id, key):
     shutil.copyfile("history.sqlite3", path)
     with closing(sqlite3.connect(path)) as db, db:
         db.execute("PRAGMA user_version=0")
+        db.execute("DROP TABLE model_checks")
         db.execute("DROP TABLE agent_decisions")
         db.execute("INSERT OR REPLACE INTO human_verdicts VALUES(?,?,?,?,?,?)",
                    (run_id, key, "2026-01", "待查", "保留备注", "2026-01-01"))
@@ -90,7 +91,8 @@ def verify_migration(run_id, key):
         assert db.execute("PRAGMA user_version").fetchone()[0] == 0
         assert not db.execute("SELECT 1 FROM sqlite_master WHERE name='agent_decisions'").fetchone()
     with closing(server.get_db(path)) as db:
-        assert db.execute("PRAGMA user_version").fetchone()[0] == 1
+        assert db.execute("PRAGMA user_version").fetchone()[0] == len(history_store.MIGRATIONS)
+        assert db.execute("SELECT count(*) FROM model_checks").fetchone()[0] == 0
         assert db.execute("SELECT count(*) FROM runs").fetchone()[0] == count
         db.execute("INSERT INTO runs SELECT NULL,created,name,mode,source_hash,rule_hash,engine,result FROM runs WHERE id=?", (run_id,))
         db.commit()
@@ -155,7 +157,7 @@ def exercise():
         "review": {"time": "下单时间", "states": "已支付", "dedup": "不去重",
                    "deductions": "不扣减", "formula": "商品金额（元）求和"}}
     with ThreadingHTTPServer(("127.0.0.1", 0), server.Dashboard) as http:
-        http.history_path = Path("history.sqlite3")
+        http.run_store = http.history_path = Path("history.sqlite3")
         thread = Thread(target=http.serve_forever, daemon=True)
         thread.start()
 
@@ -174,7 +176,7 @@ def exercise():
         try:
             assert "unfinished" not in call("config")["labels"]
             imported = call("import", {"path": workbook})
-            run = {"path": workbook, "months": ["2026-01"], "confirmed_fields": imported["rules"], "version": imported["version"], "mode": "excel"}
+            run = {"path": workbook, "months": ["2026-01"], "confirmed_fields": imported["rules"], "version": imported["version"], "mode": "excel", "baseline_type": "history"}
             old = call("run", {**run, "rules": {"orders": imported["rules"]["orders"]}})
             reject("run", {**run, "rules": {"unfinished": {}}})
             with patch.object(model, "configured", return_value=True), patch.object(model, "ask") as ask:
