@@ -2,6 +2,8 @@
 
 from datetime import date, datetime
 import re
+import operations
+from itertools import zip_longest
 import unicodedata
 
 from metric_registry import REGISTRY, REPORTS, PARSING
@@ -14,6 +16,8 @@ LABELS = {
 }
 ALIASES = {
     "单价": ("商品单价", "unit_price", "price"),
+    "渠道": ("订单渠道", "销售渠道", "channel", "sales_channel"),
+    "门店": ("店铺", "门店名称", "store", "shop", "store_name"),
     "国家": ("国家地区", "国家/地区", "country", "country_code", "收货国家"),
     "客户": ("客户编号", "客户ID", "用户ID", "customer_id", "customer", "user_id"),
     "币种": ("货币", "货币代码", "currency", "currency_code", "金额币种"),
@@ -101,8 +105,10 @@ def mapped_units(headers, item):
 
 
 def available_sheets(book):
+    operations.stage("识别工作表与列映射")
     result = []
     for sheet in book:
+        operations.check()
         if any(label in sheet.title for label in ("参考答案", "校验SQL示例")):
             continue
         sheet.reset_dimensions()
@@ -191,13 +197,39 @@ def describe(catalog, fields_by_role, resolved):
     return result
 
 
+DIMENSION_FIELDS = ("渠道", "门店", "国家", "品类")
+
+
+def parts(resolved):
+    for role, item in sorted(resolved.items()):
+        yield role, item
+        for name in item.get("shards", []):
+            yield role, {**item, "sheet": name}
+
+
+def location(sheet, index):
+    return index if isinstance(index, tuple) else (sheet, index)
+
+
+def header_difference(first, other):
+    return "、".join(f"第{i}列「{a or '空'}」→「{b or '空'}」"
+                    for i, (a, b) in enumerate(zip_longest(first, other), 1) if a != b)[:500]
+
+
 def resolve(catalog, fields_by_role, override=None, read_header=None):
     result = infer(catalog, fields_by_role)
+    # Optional dimensions must not change which worksheet wins role recognition.
+    by_sheet = {sheet["name"]: sheet["headers"] for sheet in catalog}
+    for role in {"03", "04", "06"} & result.keys():
+        item = result[role]
+        head = by_sheet[item["sheet"]][item["header"]-1]
+        for field, column in columns_for(head, DIMENSION_FIELDS).items():
+            if column not in item["fields"].values():
+                item["fields"][field] = column
     if override is None:
         return result
     if not isinstance(override, dict) or override.keys() - fields_by_role.keys():
         raise ValueError("工作表映射无效。")
-    by_sheet = {sheet["name"]: sheet["headers"] for sheet in catalog}
     for role, item in override.items():
         if item is None:
             result.pop(role, None)
@@ -211,13 +243,25 @@ def resolve(catalog, fields_by_role, override=None, read_header=None):
         row_headers = by_sheet[sheet][row - 1] if row <= len(by_sheet[sheet]) else (
             read_header(sheet, row) if read_header else []
         )
-        if (not isinstance(fields, dict) or fields.keys() - set(fields_by_role[role])
+        optional = set(DIMENSION_FIELDS) if role in {"03", "04", "06"} else set()
+        if (not isinstance(fields, dict) or fields.keys() - set(fields_by_role[role]) - optional
                 or any(type(index) is not int or not 1 <= index <= len(row_headers)
                        or not row_headers[index - 1] for index in fields.values())):
             raise ValueError(f"{LABELS[role]} 的字段映射有误。")
         if len(set(fields.values())) != len(fields):
             raise ValueError(f"{LABELS[role]} 有多个字段用了同一列。")
         result[role] = {"sheet": sheet, "header": row, "fields": fields}
+        shards = item.get("shards", [])
+        if (not isinstance(shards, list) or any(not isinstance(s, str) or s not in by_sheet for s in shards)
+                or len(set([sheet, *shards])) != len(shards)+1):
+            raise ValueError(f"{LABELS[role]} 分片重复或不存在，请核对来源表。")
+        for name in shards:
+            other = by_sheet[name][row-1] if row <= len(by_sheet[name]) else (read_header(name, row) if read_header else [])
+            if other != row_headers:
+                raise ValueError(f"{LABELS[role]} 分片「{name}」第 {row} 行表头与「{sheet}」不一致，"
+                                 + header_difference(row_headers, other) + "。请统一表头及列顺序。")
+        if shards:
+            result[role]["shards"] = shards
         for key, options in (("decimal", ("dot", "comma")), ("date_order", ("dmy", "mdy"))):
             if key in item:
                 if item[key] not in options:
@@ -235,14 +279,22 @@ def peek_header(book, sheet, row):
     return [None if cell is None else str(cell) for cell in cells]
 
 
-def mapped_rows(sheet, item):
+def mapped_rows(sheet, item, digest=None):
     sheet.reset_dimensions()
     columns = item["fields"]
     if not columns:
         return []
     rows = []
-    for number, row in enumerate(sheet.iter_rows(min_row=item["header"] + 1, max_col=max(columns.values()),
+    for number, row in enumerate(sheet.iter_rows(min_row=item["header"] + 1, max_col=max(columns.values()) if digest is None else None,
                                                   values_only=True), item["header"] + 1):
+        if number % 4096 == 0:
+            operations.stage(f"读取数据 · {sheet.title} · 第 {number:,} 行")
+        if digest is not None:
+            end = len(row)
+            while end and row[end-1] is None:
+                end -= 1
+            if end:
+                digest.update((repr(tuple(row[:end])) + "\n").encode("utf-8"))
         values = {field: row[index - 1] if index <= len(row) else None for field, index in columns.items()}
         if any(value is not None and value != "" for value in values.values()):
             rows.append((number, values))

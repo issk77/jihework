@@ -176,11 +176,24 @@ def verify_isolation(base, folder):
     freight = cells["E4"]["condition"]
     ids = set(preview["group_row_ids"][freight])
     assert len(ids) == 207 and cells["D4"]["row_id"] in ids and cells["A4"]["row_id"] not in ids
+    blocked = verify.fetch(base, "/api/run", payload)
+    assert blocked["conclusion"]["groups"] == 0 and blocked["issues_total"] == 212
+    request = verify.confirmed_export(base, blocked["id"], [])
+    with urlopen(request, timeout=10) as response, closing(load_workbook(BytesIO(response.read()))) as export:
+        assert export.active.title == "行级问题" and export.active.max_row == 7 + 212
     chosen = [freight, cells["A4"]["condition"], cells["D4"]["condition"] + " · D4", cells["B5"]["condition"]]
     run = verify.fetch(base, "/api/run", {**payload, "isolate": chosen})
     assert run["isolation"]["count"] == 210 and run["issues_total"] == 212
     saved = verify.fetch(base, f'/api/history/{run["id"]}')
     assert run["issues"] == saved["issues"][:200] and len(saved["issues"]) == saved["issues_total"] == 212
+    compact = verify.fetch(base, f'/api/history/{run["id"]}?view=report')
+    assert compact == {**saved, "issues": saved["issues"][:200]}
+    try:
+        excel_export.build_export(saved, [])
+    except ValueError as exc:
+        assert "至少选择一行" in str(exc)
+    else:
+        raise AssertionError("有可选分组时不能导出空筛选")
     data = server.excel_export.build_export(saved, [["gmv", "2026-01"]])
     with closing(load_workbook(BytesIO(data))) as export:
         assert export["行级问题"].max_row == 7 + 212
@@ -382,6 +395,8 @@ def verify_scope(base, folder, run_store):
     payload["months"] = ["2026-01"]
     jan = submit()
     assert jan["period"]["excluded"] == ["2026-02"]
+    assert any("品类报表没有月份列" in note for note in jan["conclusion"]["review_notes"])
+    assert not any("品类报表没有月份列" in note for note in full["conclusion"]["review_notes"])
     assert "跨期" in jan["group_baselines"]["units"]["食品"]["reason"]
     assert not any(d["metric"] == "units" for d in jan["drift"])
     assert audit.run_definitions(jan)["gmv"]["unit"] == "GBP"
@@ -493,6 +508,109 @@ def retail_fixture(path):
         categories.append(["品类", "销量（件）"])
         categories.append(["食品", 5])
         book.save(path)
+
+
+def verify_order_conflicts(base, folder):
+    path = folder / "order-conflicts.xlsx"
+    jan, feb, mar = "2026-01", "2026-02", "2026-03"
+    with closing(Workbook()) as book:
+        orders = book.active
+        orders.title = "订单主表"
+        orders.append(["订单编号", "下单时间", "支付时间", "订单状态", "商品金额"])
+        orders.append(["A", "2026-01-01", "2026-01-01", "已支付", 10])
+        orders.append(["A", "2026-01-01", "2026-01-01", "已支付", 10])
+        orders.append(["B", "2026-02-27", "2026-02-28", "已支付", 20])
+        orders.append(["B", "2026-02-27", "2026-03-01", "已支付", 25])
+        orders.append(["C", "2026-03-03", "2026-03-03", "已支付", 30])
+        monthly = book.create_sheet("月报")
+        monthly.append(["月份", "GMV", "有效订单数"])
+        for month, value in ((jan, 10), (feb, 20), (mar, 31)):
+            monthly.append([month, value, 1])
+        items = book.create_sheet("订单明细")
+        items.append(["订单编号", "数量", "品类"])
+        items.append(["A", 5, "食品"])
+        categories = book.create_sheet("品类报表")
+        categories.append(["品类", "销量"])
+        categories.append(["食品", 5])
+        book.save(path)
+
+    def submit(months, rules, **options):
+        opened = verify.fetch(base, "/api/import", {"path": str(path)})
+        return verify.fetch(base, "/api/run", {"path": str(path), "version": opened["version"], "months": months,
+                            "mode": "excel", "baseline_type": "history", "rules": rules, "confirmed_fields": rules, **options})
+
+    rule = dict(time_field="下单时间", states=["已支付"], deduplicate=True)
+    rules = {"orders": rule, "gmv": verify_formats.RULE, "units": dict(rule, category_source="items")}
+    first = submit([jan], rules)
+    assert [first["metrics"][k]["rows"][0]["expected"] for k in rules] == [1, 10, 5]
+    assert first["conclusion"]["status"] == "数值通过"
+    assert submit([jan], {"orders": dict(rule, deduplicate=False)})["metrics"]["orders"]["rows"][0]["expected"] == 2
+    for months in ([feb], [jan, feb], [jan, feb, mar]):
+        run = submit(months, rules)
+        assert all("涉及 1 个订单号" in run["metrics"][k]["blocked"] for k in rules)
+
+    mixed = submit([jan, mar], {"gmv": rules["gmv"], "orders": dict(rule, time_field="支付时间")})
+    assert "按支付时间" in mixed["metrics"]["orders"]["blocked"]
+    gmv = mixed["metrics"]["gmv"]
+    assert [r["expected"] for r in gmv["rows"]] == [10, 30]
+    trial = next(t for t in gmv["trials"] if t["title"] == "按支付月归属")
+    assert "按支付时间" in trial["skipped"] and not trial["matched"]
+    risk = next(r for r in mixed["risks"] if r["title"] == audit.ORDER_CONFLICT)
+    assert risk["count"] == 1 and risk["period_counts"] == {"下单时间": 0, "支付时间": 1}
+    assert risk["scope"] in report_md.render(mixed)
+    with closing(load_workbook(BytesIO(excel_export.build_export(mixed, [["gmv", jan]])))) as export:
+        assert risk["scope"] in [c.value for c in export["运行说明"]["B"]]
+
+    # The conflicting version is outside January but shares an ID with a January row.
+    with closing(load_workbook(path)) as book:
+        book.active.append(["A", "2026-02-01", "2026-02-01", "未知渠道", 40])
+        book.save(path)
+    cross = submit([jan], rules)
+    assert all("按下单时间" in cross["metrics"][k]["blocked"] for k in rules)
+    issue = next(i for i in cross["issues"] if i["cell"] == "D7")
+    isolated = submit([jan], rules, isolate=[issue["condition"] + " · D7"])
+    assert isolated["isolation"]["count"] == 1 and isolated["conclusion"]["status"] == "数值通过"
+    assert any(row["metric"] == "gmv" and row["before"] is None and row["after"] == 10
+               for row in isolated["diagnostics"]["impact"])
+
+
+def verify_retest_scope(base, folder):
+    path = folder / "remap.xlsx"
+    with closing(Workbook()) as book:
+        book.active.title = "订单主表"
+        book.active.append(["订单编号", "下单时间", "订单状态", "商品金额", "备用金额"])
+        book.active.append(["A", "2026-01-03", "已支付", 100, 90])
+        monthly = book.create_sheet("月报")
+        monthly.append(["月份", "GMV"])
+        monthly.append(["2026-01", 90])
+        book.save(path)
+    opened = verify.fetch(base, "/api/import", {"path": str(path)})
+    rules = {"gmv": verify_formats.RULE}
+    packet = {"path": str(path), "mode": "excel", "baseline_type": "history", "version": opened["version"],
+              "rules": rules, "confirmed_fields": rules, "months": opened["months"]}
+    original = verify.fetch(base, "/api/run", packet)
+    snap = verify.fetch(base, "/api/baselines/freeze", {"run_id": original["id"], "confirmed_by": "复核员"})
+    verify.fetch(base, "/api/verdict", {"run_id": original["id"], "metric": "gmv", "bucket": "2026-01", "verdict": "已修复"})
+    timed = verify.fetch(base, "/api/run", {**packet, "timing": {"timezone": "UTC"}})
+    assert "时区" in timed["unverifiable"][0]["reason"]
+    mapping = opened["layout"]
+    mapping["03"]["fields"]["商品金额"] = 5
+    mapped = verify.fetch(base, "/api/import", {"path": str(path), "mapping": mapping})
+    packet.update(mapping=mapping, version=mapped["version"])
+    comparison = verify.fetch(base, "/api/baselines/preview", {**packet, "baseline_type": "snapshot", "snapshot_id": snap["id"]})
+    assert comparison["metrics"]["gmv"]["reason"] == "字段映射不同"
+    changed = verify.fetch(base, "/api/run", {**packet,
+                           "report_sql": {"gmv": "SELECT '2026-01' AS bucket, 91 AS value"}})
+    assert changed["conclusion"]["status"] == "数值通过" and "retest" not in changed["metrics"]["gmv"]["rows"][0]
+    assert changed["unverifiable"][0]["reason"] == changed["group_baselines"]["gmv"]["2026-01"]["reason"] == "字段映射不同"
+    matrix = verify.fetch(base, "/api/history/compare", {"run_ids": [original["id"], changed["id"]]})
+    assert matrix["rows"][0]["values"][1]["reason"] == "字段映射不同"
+    prior = verify.fetch(base, f'/api/history/{original["id"]}?view=report')
+    assert prior["metrics"]["gmv"]["rows"][0]["retest"]["reason"] == "字段映射不同"
+    note = changed["conclusion"]["review_notes"][0]
+    assert "业务 SQL" in note and "1/1" in note and note in report_md.render(changed)
+    with closing(load_workbook(BytesIO(excel_export.build_export(changed, [["gmv", "2026-01"]])))) as export:
+        assert note in [c.value for c in export["运行说明"]["B"]]
 
 
 def verify_quality(base, folder):
@@ -638,7 +756,7 @@ def verify_quality(base, folder):
     packet["version"] = call("import", {"path":str(path)})["version"]
     assert "明细合计不符" in run(gmv=skip)["metrics"]["gmv"]["blocked"]
     from urllib.request import urlopen
-    with urlopen(base + "/api/markdown/" + str(final["id"])) as response:
+    with urlopen(verify.confirmed_export(base, final["id"])) as response:
         text = response.read().decode()
         assert "已复验" in text and "建议动作" in text and "复验条件" in text and "稽核结论" in text
         assert all(f"#run-{identity}" in text for identity in (final["id"], original["id"]))
@@ -717,6 +835,98 @@ def verify_datasets(base, folder):
         summary = call("baselines/preview",{**packet,"mode":"source","baseline_type":"cloud"})
     assert summary["values"]["units"]["办公用品"] == 5
     assert "品类报表" in call("run",{**packet,"mode":"excel", "baseline_type":"history"})["metrics"]["units"]["blocked"]
+
+
+def verify_session_contributions(base, folder):
+    source = folder / "重复会话.xlsx"
+    with closing(Workbook()) as wb:
+        sheet = wb.active
+        sheet.append(["会话ID", "会话时间", "会话结果", "渠道"])
+        sheet.append(["001", "2026-01-01", "浏览", "广告"])
+        sheet.append(["001", "2026-01-02", "下单成功", "搜索"])
+        sheet.append(["002", "2026-01-03", "加购未下单", "广告"])
+        monthly = wb.create_sheet("月报")
+        monthly.append(["月份", "下单转化率"])
+        monthly.append(["2026-01", 1])
+        wb.save(source)
+    data = verify.fetch(base, "/api/import", {"path": str(source)})
+    rules = {"conversion": {"success": "下单成功", "all_sessions": True, "deduplicate": True}}
+    run = verify.fetch(base, "/api/run", {"path": str(source), "mode": "excel", "months": data["months"],
+                       "version": data["version"], "rules": rules, "confirmed_fields": rules})
+    row, = run["metrics"]["conversion"]["rows"]
+    assert row["expected"] == 0.5 and row["distribution"]["dimensions"]["渠道"]["largest"] == {"label": "广告", "delta": 0.5}
+    result = verify.fetch(base, "/api/group-export", {"run_id": run["id"], "metric": "conversion",
+                          "bucket": "2026-01", "confirm": True})
+    assert result["reasons"] == {"去重": 1}
+    with closing(load_workbook(result["path"])) as excel:
+        assert excel["纳入行"]["C2"].value == 3 and excel["排除行"]["C2"].value == 2
+        assert excel["纳入行"]["E2"].value == 0.5 and excel["纳入行"]["F3"].value == 0.5
+
+
+def verify_shards(base, folder):
+    def call(endpoint, data):
+        return verify.fetch(base, "/api/" + endpoint, data)
+
+    def source(*paths):
+        spec = {"path": "\n".join(map(str, paths))}
+        return {**spec, "preview_digest": call("files/preview", spec)["digest"]}
+
+    def rejected(route, payload, message):
+        try:
+            call(route, payload)
+        except HTTPError as error:
+            assert error.code == 400 and message in json.load(error)["error"]
+        else:
+            raise AssertionError(message)
+
+    first, second, copy = [folder / f"分店{i}.csv" for i in (1, 2, 3)]
+    month = folder / "各店合计.csv"
+    month.write_text("月份,GMV,有效订单数\n2026-01,105,2\n", encoding="utf8")
+    head = "订单号,下单时间,订单状态,商品金额,渠道,门店\n"
+    first.write_text(head + "=1+1,20260101,已支付,100,线下,北京\nZ,20260102,已取消,5,线上,深圳\n", encoding="utf8")
+    second.write_text(head + "B,20260101,已支付,错,线下,上海\n=1+1,20260101,已支付,100,线下,北京\n"
+                      "F,20260201,已支付,9,线上,深圳\n", encoding="utf8")
+    copy.write_bytes(second.read_bytes())
+    spec = source(first, month)
+    layout = call("import", spec)["layout"]
+    layout["03"]["fields"].update(渠道=5, 门店=6)
+    call("import", {**spec, "mapping": layout, "save_mapping": True})
+    spec = source(first, second, copy, month)
+    reused = call("import", spec)
+    assert not reused["version"] and reused["mapping_changed"] == ["订单主表"]
+    assert reused["layout"]["03"]["shards"] == [second.name, copy.name]
+    spec["mapping"] = reused["layout"]
+    data = call("import", spec)
+    assert any("跳过重复分片" in w for w in data["quality"]["warnings"])
+    rules = {"gmv": verify_formats.RULE}
+    packet = {**spec, "version": data["version"], "months": ["2026-01"], "mode": "excel",
+              "rules": rules, "confirmed_fields": rules}
+    issue = next(i for i in call("issues", packet)["issues"] if i["field"] == "商品金额")
+    assert (issue["sheet"], issue["row"]) == (second.name, 2)
+    run = call("run", {**packet, "isolate": [issue["condition"]]})
+    assert run["isolation"]["count"] == 1
+    row, = run["metrics"]["gmv"]["rows"]
+    assert row["expected"] == 100
+    dims = row["distribution"]["dimensions"]
+    assert dims["门店"]["largest"] == {"label": "深圳", "delta": 5}
+    assert dims["渠道"]["largest"]["label"] == "线上"
+    export = {"run_id": run["id"], "metric": "gmv", "bucket": "2026-01"}
+    rejected("group-export", export, "确认")
+    export["confirm"] = True
+    result = call("group-export", export)
+    assert result["reasons"] == {"订单状态不符": 1, "期间外": 1, "隔离": 1, "去重": 1}
+    with closing(load_workbook(result["path"])) as excel:
+        good, bad = excel["纳入行"], excel["排除行"]
+        assert good.max_row == 2 and good["A2"].value == first.name and good["C2"].value == 2
+        assert good["G2"].value == "=1+1" and good["G2"].data_type == "s"
+        assert bad["A3"].value == second.name and bad["C3"].value == 2
+    copy.write_text(head + "C,20260102,已支付,55,线上,深圳\n", encoding="utf8")
+    rejected("group-export", export, "源文件")
+    copy.write_text(head.replace("门店", "分区"), encoding="utf8")
+    changed = source(first, second, copy, month)
+    rejected("import", {**changed, "mapping": spec["mapping"]}, "第6列「门店」→「分区」")
+    stale = call("import", changed)
+    assert not stale["version"] and "第6列「门店」→「分区」" in stale["plan_status"]
 
 
 def verify_confirmations(base, folder):
@@ -832,6 +1042,9 @@ def verify_cache(path):
 
 def verify_report_outputs():
     bucket = "2026-01"
+    rounded = audit.compare({bucket: 100.02 + 0.005}, {bucket: 100.03}, 2)
+    assert rounded[0]["difference"] == "0.01" and "舍入边界" in audit_summary.rounding_note(rounded)
+    assert not audit_summary.rounding_note(audit.compare({bucket: 100.02}, {bucket: 100.03}, 2))
     metric = {"rows": [{**row, "cells": ["月报!B2"]} for row in
                        audit.compare({bucket: 0.039657}, {bucket: 0.357985}, 6)]}
     run = {"id": 1, "mode": "excel", "created": "2026-02-01", "engine": "本地", "name": "测试",
@@ -860,6 +1073,270 @@ def verify_report_outputs():
     assert card["status"] == "无法完成" and not card["groups"] and "口径未确认" in card["blocked"][0]
 
 
+@contextmanager
+def dashboard(history):
+    with server.DashboardServer(("127.0.0.1", 0), server.Dashboard) as http:
+        http.history_path = history
+        thread = Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+        try:
+            yield lambda route, data=None: verify.fetch(f"http://127.0.0.1:{http.server_port}", "/api/" + route, data)
+        finally:
+            http.shutdown()
+            thread.join()
+
+
+def verify_persistent_standards(folder):
+    import history_store
+    from hashlib import sha256
+    history = folder / "cross-day.sqlite3"
+    path = folder / "source.xlsx"
+    baseline = folder / "limits.xlsx"
+    month = "2026-01"
+
+    def source(total):
+        with closing(Workbook()) as book:
+            orders = book.active
+            orders.title = "交易"
+            orders.append(["订单号", "订单状态", "下单时间", "商品金额", "计算列"])
+            orders.append([1234567890123456, "已支付", "2026-01-02", 50, "=D2+1"])
+            orders.append(["0001", "已支付", "2026-01-03", 30, "=D3+1"])
+            orders.append([123, "已支付", "2026-01-04", 20, "=D4+1"])
+            orders["A4"].number_format = "0.00E+00"
+            orders.row_dimensions[3].hidden = True
+            sessions = book.create_sheet("访客")
+            sessions.append(["会话ID", "会话时间", "会话结果"])
+            sessions.append(["001", "2026-01-01", "下单成功"])
+            sessions.append(["002", "2026-01-02", "浏览"])
+            report = book.create_sheet("月报")
+            report.append(["月份", "GMV", "下单转化率"])
+            report.append([month, total, .5])
+            book.save(path)
+
+    def limits(low, high, rate=.5, period=month):
+        with closing(Workbook()) as book:
+            book.active.append(["月份", "GMV下限", "GMV上限", "下单转化率"])
+            book.active.append([period, low, high, rate])
+            book.save(baseline)
+
+    def rejected(route, payload, message):
+        try:
+            call(route, payload)
+        except HTTPError as error:
+            assert error.code == 400 and message in json.load(error)["error"]
+        else:
+            raise AssertionError("未拒绝错误输入 " + message)
+
+    def group(run, key="gmv"):
+        return run["metrics"][key]["rows"][0]
+
+    source(101)
+    config = audit.REGISTRY_FILE.read_bytes()
+    with dashboard(history) as call:
+        data = call("import", {"path": str(path)})
+        quality = data["quality"]
+        file, = quality["files"]
+        assert file["sha256"] == sha256(path.read_bytes()).hexdigest() and file["size"] == path.stat().st_size
+        sheet = next(s for s in file["sheets"] if s["name"] == "交易")
+        assert sheet["hidden"] == 1 and sheet["formulas"] == 3 and sheet["rows"] == 3
+        assert "2026-01-02 至 2026-01-04" in sheet["dates"]
+        warnings = " ".join(quality["warnings"])
+        assert all(text in warnings for text in ("计入 1 行", "3 个公式", "重算并保存", "交易!A2", "15 位",
+                                                  "交易!A4", "科学计数法", "前导零", "A3")) and "访客" not in warnings
+        rules = {"gmv": {**data["rules"]["gmv"], "refund_cutoff": "none"}}
+        packet = {"path": str(path), "version": data["version"], "rules": rules, "confirmed_fields": rules,
+                  "months": [month], "baseline_type": "history", "mode": "excel"}
+        initial = call("run", packet)
+        assert group(initial)["status"] == "数值偏差" and group(initial)["severity"] == "重要"
+        assert initial["quality"]["files"] == quality["files"] and file["sha256"] in report_md.render(initial)
+        assert "前导零" in report_md.render(initial)
+        with closing(load_workbook(BytesIO(excel_export.build_export(initial, [["gmv", month]])))) as out:
+            assert out["源文件清单"]["D8"].value == file["sha256"]
+        limits_config = {"absolute": "1", "relative": "0", "materiality": "0"}
+        def override(**values):
+            return {**packet, "thresholds": {"gmv": {**limits_config, **values}}}
+        for invalid in ("", "-1", "NaN", "Infinity", True, None):
+            rejected("run", override(absolute=invalid), "非负数")
+        for settings in (override(), override(absolute=0, relative=".01")):
+            within = call("run", settings)
+            assert group(within)["status"] == "通过" and group(within)["difference"] == "1.00"
+            assert within["conclusion"]["passed"] == 1 and "容差不同" in within["group_baselines"]["gmv"][month]["reason"]
+            assert not within["drift"]
+        assert "相对容差 0.01" in report_md.render(within)
+        minor = call("run", override(absolute=0, materiality=2))
+        assert group(minor)["severity"] == "提示" and minor["conclusion"]["notices"] == 1
+        assert audit.compare({"a": 1}, {"a": 1.2}, 0, tolerance=limits_config)[0]["status"] == "数值格式错误"
+        assert audit.REGISTRY_FILE.read_bytes() == config
+        call("verdict", {"run_id": initial["id"], "metric": "gmv", "bucket": month, "verdict": "已修复", "note": "跨天复验"})
+        snapshot = call("baselines/freeze", {"run_id": initial["id"], "confirmed_by": "测试"})
+    with closing(sqlite3.connect(history)) as db, db:
+        db.execute("PRAGMA user_version=2")
+        db.execute("DROP INDEX runs_by_workbook")
+        db.execute("DROP TABLE run_retests")
+    with dashboard(history) as call:
+        assert len(call("history")) == 4
+        backup, = folder.glob("cross-day.sqlite3.v2.*.sqlite3")
+        with closing(sqlite3.connect(backup)) as db:
+            assert db.execute("PRAGMA user_version").fetchone()[0] == 2
+        with closing(history_store.connect(history)) as db:
+            assert db.execute("SELECT 1 FROM sqlite_master WHERE name='runs_by_workbook'").fetchone()
+        original = "history/" + str(initial["id"])
+        assert group(call(original))["judgment"]["note"] == "跨天复验"
+        assert group(call(original))["retest"]["status"] == "待复验"
+        source(100)
+        opened = call("import", {"path":str(path)})
+        packet["version"] = opened["version"]
+        again = call("run", packet)
+        assert again["baseline"] == initial["id"] and group(again)["retest"]["status"] == "已复验"
+        assert group(call(original))["retest"]["run_id"] == again["id"]
+        with closing(history_store.connect(history)) as db:
+            assert db.execute("SELECT status FROM run_retests WHERE original_id=? AND run_id=?",
+                              (initial["id"], again["id"])).fetchone()[0] == "已复验"
+        frozen = {**packet, "baseline_type": "snapshot", "snapshot_id": snapshot["id"], "standard": "interval",
+                  "half_widths": {"gmv": 1}}
+        assert call("baselines/preview", frozen)["values"]["gmv"][month] == "[100.00, 102.00]"
+        assert group(call("run", frozen))["outcome"] == "在区间内"
+        assert group(call("run", {**frozen, "standard": "minimum"}))["outcome"] == "低于下限"
+        bounded = {**packet, "baseline_type": "external", "baseline_path": str(baseline), "standard": "interval"}
+        for low, high, state, distance in [(100,110,"在区间内","0.00"), (90,100,"在区间内","0.00"),
+                                            (90,105,"在区间内","5.00"), (101,102,"低于下限","1.00"),
+                                            (90,98,"高于上限","2.00")]:
+            limits(low, high)
+            preview = call("baselines/preview", bounded)
+            assert "下限" in preview["version_note"] and preview["metrics"]["gmv"]["coverage"] == 1
+            run = call("run", bounded)
+            row = group(run)
+            assert row["reported"] is None and row["outcome"] == state and row["difference"] == distance
+            assert (row["status"] == "通过") == (state == "在区间内") and not run["drift"]
+            assert "不可直接比较漂移" in report_md.render(run) and state in report_md.render(run)
+            assert len(run["quality"]["files"]) == 2 and "retest" not in row
+        with closing(load_workbook(BytesIO(excel_export.build_export(run, [["gmv", month]])))) as out:
+            assert out["筛查结果"]["E8"].value == "[90.00, 98.00]"
+        saved = call("baselines/freeze", {"run_id": run["id"], "confirmed_by": "复核人"})
+        replay = call("run", {**frozen, "snapshot_id": saved["id"], "half_widths": {}})
+        assert group(replay)["bounds"] == group(run)["bounds"] and group(replay)["outcome"] == "高于上限"
+        limits(100, 90)
+        rejected("run", bounded, "下限不能高于上限")
+        limits(90, 100, period="2026-02")
+        assert group(call("run", bounded))["status"] == "基线缺组"
+        conversion = {"conversion": opened["rules"]["conversion"]}
+        for rate, direction, outcome in [(.5, "minimum", "达到阈值"), (.51, "minimum", "低于下限"), (.49, "maximum", "高于上限")]:
+            limits(90, 100, rate)
+            run = call("run", {**bounded, "rules": conversion, "confirmed_fields": conversion, "standard": direction})
+            assert group(run, "conversion")["outcome"] == outcome
+        preview = call("history/cleanup", {"keep": 1})
+        assert preview["count"] > 0 and not preview["backup"]
+        rejected("history/cleanup", {"keep": 1, "confirm": True}, "重新预览")
+        done = call("history/cleanup", {"keep": 1, "confirm": True, "preview": preview["preview"]})
+        assert done["count"] == preview["count"] and Path(done["backup"]).is_file()
+        assert group(call(original))["judgment"]["note"] == "跨天复验"
+        assert {s["id"] for s in call("baselines")} == {snapshot["id"], saved["id"]}
+        duplicate = folder / "copy.xlsx"
+        duplicate.write_bytes(path.read_bytes())
+        assert "重复选入" in " ".join(audit.load_input(str(path) + "\n" + str(duplicate))["quality"]["warnings"])
+        assert not audit.load_input(str(folder / "sample.xlsx"))["quality"]["warnings"]
+        with patch("source_manifest.EXCEL_ROWS", 3):
+            assert any("Excel 上限" in msg for msg in audit.load_input(str(path))["quality"]["warnings"])
+        with dashboard(history) as reopened:
+            assert group(reopened(original))["retest"]["status"] == "无法复验"
+            assert group(reopened(f"history/{again['id']}"))["retest"]["status"] == "已复验"
+
+
+def verify_distribution(base, folder):
+    def call(route, data=None):
+        return verify.fetch(base, "/api/" + route, data)
+
+    def reject(route, data=None):
+        try:
+            call(route, data)
+        except HTTPError as err:
+            assert err.code == 400
+        else:
+            raise AssertionError(route)
+
+    before = call("history")
+    demo = call("demo", {})
+    row, = demo["metrics"]["orders"]["rows"]
+    assert (row["expected"], row["reported"], float(row["difference"])) == (2, 3, 1)
+    assert not demo["conclusion"]["refund_warning"] and "快照" in demo["conclusion"]["snapshot"]
+    assert all(v == "未提供" for v in demo["timing"].values()) and len(demo["timing"]) == 4
+    with patch("server.excel_export.build_export") as xlsx, patch("server.report_md.render") as markdown:
+        reject("export", {"run_id": demo["id"], "selection": [["orders", "2026-01"]]})
+        reject(f"markdown/{demo['id']}")
+        xlsx.assert_not_called()
+        markdown.assert_not_called()
+    assert "订单号" in " ".join(call("export/preview", {"kind":"xlsx", "run_id":demo["id"],
+                                  "selection":[["orders", "2026-01"]]})["lines"])
+    with urlopen(verify.confirmed_export(base, demo["id"], [["orders", "2026-01"]])) as response:
+        with closing(load_workbook(BytesIO(response.read()))) as wb:
+            assert wb["筛查结果"]["G8"].value == 1
+    call("demo/clear", {"run_id": demo["id"]})
+    assert before == call("history")
+
+    path = folder / "跨期核对.xlsx"
+    scope_fixture(path)
+    with closing(load_workbook(path)) as wb:
+        refunds = wb.create_sheet("退款记录")
+        refunds.append(["退款单号","订单号","退款时间","退款金额"])
+        refunds.append(["x1","A","2026-01-17",10])
+        refunds.append(["x2","A","2026-02-01",25])
+        secret = wb.create_sheet("未映射内部备注")
+        secret.append(["订单号", "备注"])
+        secret.append(["A", "业务备注"])
+        secret.sheet_state = "veryHidden"
+        wb.save(path)
+    data = call("import", {"path": str(path)})
+    preview = call("cloud/preview", {"path": str(path), "mapping": data["layout"], "question": "核对订单",
+                                     "cloud": {"url": "https://model.example/v1", "model": "test"}})
+    assert any("隐藏表" in line and secret.title in line for line in preview["sensitive"])
+    assert any("未映射表" in line and secret.title in line for line in preview["sensitive"])
+    assert "订单号" in preview["sensitive"][3] and "备注" in preview["sensitive"][3]
+    rules = {"orders": {k: verify_formats.RULE[k] for k in ("states","time_field","deduplicate")}}
+    packet = {"path": str(path), "version": data["version"], "rules": rules, "confirmed_fields": rules,
+              "months": ["2026-01"], "mode": "excel", "baseline_type": "external",
+              "baseline_meta": {"provider": "门店财务", "version": "v3", "note": "关账后复核"}}
+    target = folder / "业务标准202601.xlsx"
+    with closing(Workbook()) as wb:
+        sheet = wb.active
+        sheet.title = "华北"
+        sheet.append(["一月关账标准"])
+        sheet.append(["目标", "编号", "财务期", "最高"])
+        sheet.append([1, "北京", "2026-01", 3])
+        wb.save(target)
+    layout = {"07": {"sheet": sheet.title, "header": 2, "fields": {"月份":3, "有效订单数":1}}}
+    config = call("baselines/mapping", {"path":str(target)})
+    call("baselines/mapping", {"path":str(target), "mapping":layout, "save": True, "digest":config["digest"]})
+    copy = folder / "业务标准202602.xlsx"
+    copy.write_bytes(target.read_bytes())
+    restored = call("baselines/mapping", {"path":str(copy)})
+    assert restored["mapping"] == layout and "复用" in restored["message"]
+    packet.update(baseline_path=str(copy), baseline_mapping=restored["mapping"], baseline_digest=restored["digest"])
+    summary = call("baselines/preview", packet)
+    assert summary["values"]["orders"]["2026-01"] == 1
+    assert summary["provenance"]["provider"] == "门店财务"
+    run = call("run", packet)
+    reject("demo/clear", {"run_id":run["id"]})
+    assert call("history/"+str(run["id"]))["baseline_info"]["provenance"] == summary["provenance"]
+    assert run["refund_timing"]["count"] == 1 and run["refund_timing"]["total"] == 2
+    assert "25.00" in run["conclusion"]["refund_warning"] and "50.00%" in run["conclusion"]["refund_warning"]
+    assert not call("run", {**packet, "refund_threshold":50})["conclusion"]["refund_warning"]
+    reject("run", {**packet, "refund_threshold":101})
+    md = report_md.render(run)
+    assert all(token in md for token in ("门店财务","关账后复核","v3","跨期退款金额","50.00%"))
+    with urlopen(verify.confirmed_export(base, run["id"], [["orders","2026-01"]])) as result:
+        with closing(load_workbook(BytesIO(result.read()))) as wb:
+            text = str(list(wb["运行说明"].values))
+            assert "门店财务" in text and "跨期退款金额" in text
+    layout["07"]["fields"]["有效订单数上限"] = 4
+    interval = call("run", {**packet, "standard":"interval", "baseline_mapping":layout})
+    assert interval["metrics"]["orders"]["rows"][0]["status"] == "通过"
+    with closing(load_workbook(copy)) as wb:
+        wb.active["A2"] = "不同目标"
+        wb.save(copy)
+    assert "未复用" in call("baselines/mapping", {"path":str(copy)})["message"]
+    reject("run", packet)
+
+
 def main():
     if not __debug__:
         raise RuntimeError("Run with assertions enabled")
@@ -867,6 +1344,7 @@ def main():
         folder = Path(d)
         path = fixture(folder)
         verify_report_outputs()
+        verify_persistent_standards(folder)
         verify_cache(path)
         verify_formats.matrix(folder)
         http.reports_dir = folder / "reports"
@@ -878,9 +1356,14 @@ def main():
             verify_preflight(base, http, path)
             changed, check = verify_file_baselines(base, folder)
             verify_isolation(base, folder)
-            verify_scope(base, folder, http.run_store)
+            verify_scope(base, folder, history)
+            verify_order_conflicts(base, folder)
+            verify_retest_scope(base, folder)
             verify_quality(base, folder)
             verify_datasets(base, folder)
+            verify_shards(base, folder)
+            verify_session_contributions(base, folder)
+            verify_distribution(base, folder)
             verify_confirmations(base, folder)
             verify.verify_model_numbers(history)
             verify.verify_cloud(base, verify.verify_flexible_input(base, history), history)
@@ -888,13 +1371,14 @@ def main():
             verify.verify_cloud_workbook(base, str(path), history)
             verify.verify_deepseek(base, history)
             verify.verify_cloud_profiles(base, http, history)
-            assert server.get_history(http.run_store) and not server.get_history(history)
+            records = server.get_history(history)
+            assert records == verify.fetch(base, "/api/history") and records
         finally:
             http.shutdown()
             thread.join()
         with server.DashboardServer(("127.0.0.1", 0), server.Dashboard) as fresh, test_cloud() as adapter:
             fresh.history_path = history
-            assert not server.get_history(fresh.run_store)
+            assert server.get_history(fresh.history_path) == records
             base = f"http://127.0.0.1:{fresh.server_port}"
             thread = Thread(target=fresh.serve_forever, daemon=True)
             thread.start()

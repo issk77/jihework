@@ -15,6 +15,9 @@ def comparison_cell(key, spec, row, reference, reason, first):
 
     cell = {"status": row["status"], "expected": display(row.get("expected")),
             "reported": display(row.get("reported")), "difference": display(row.get("difference"), True)}
+    if row.get("bounds"):
+        cell["bounds"] = row["bounds"]["label"]
+        cell["status"] = row.get("outcome", row["status"])
     if first:
         return cell
     if reason or not reference:
@@ -25,6 +28,8 @@ def comparison_cell(key, spec, row, reference, reason, first):
     if change is not None:
         cell["change"] = display(change, True) if Decimal(change) else "不变"
     if reference.get("difference") is not None and row.get("difference") is not None:
+        if row.get("bounds") and "通过" in (reference["status"], row["status"]):
+            return cell
         gap = abs(Decimal(row["difference"])) - abs(Decimal(reference["difference"]))
         direction = "扩大 " if gap > 0 else "缩小 "
         cell["gap"] = direction + display(abs(gap), True).lstrip("+") if gap else "持平"
@@ -38,7 +43,7 @@ def compare_runs(db, ids):
         raise ValueError("请勾选至少两条不同的运行记录。")
     runs = []
     for identity in ids:
-        saved = db.execute("SELECT result FROM runs WHERE id=? AND mode='excel'", (identity,)).fetchone()
+        saved = db.execute("SELECT json_remove(result, '$.issues') FROM runs WHERE id=? AND mode='excel'", (identity,)).fetchone()
         if not saved:
             raise ValueError(f"本次工作台中没有校验记录 #{identity}。")
         run = json.loads(saved[0])
@@ -63,25 +68,30 @@ def compare_runs(db, ids):
                     values.append({"status": "未选指标" if not spec else metric.get("blocked") or "无此分组"})
                     continue
                 reason = ""
-                if run["months"] != anchor["months"] or run["timing"] != anchor["timing"]:
+                if run["months"] != anchor["months"]:
                     reason = "期间不同"
-                elif run["mapping_hash"] != anchor["mapping_hash"]:
-                    reason = "字段映射不同"
                 elif not base:
                     reason = "参照未选该指标"
-                elif not baselines.same_version(base, spec):
-                    reason = "指标口径不同"
+                else:
+                    reason = baselines.policy_change(base, spec) or (
+                        baselines.scope_change(anchor, run) if baselines.same_version(base, spec) else "指标口径不同")
                 values.append(comparison_cell(key, spec, group[bucket], groups[0].get(bucket),
                                               reason, run is anchor))
             rows.append({"metric": key, "label": label, "bucket": bucket, "values": values})
     return {"ids": [r["id"] for r in runs], "rows": rows}
 
 
-def comparable_retest(original, current, metric):
+def retest_mismatch(original, current, metric):
     before, after = baselines.definitions(original).get(metric, {}), baselines.definitions(current).get(metric, {})
-    return (baselines.same_version(before, after)
-            and original.get("months") == current.get("months")
-            and original.get("isolation", {}).get("conditions", []) == current.get("isolation", {}).get("conditions", []))
+    if original.get("months") != current.get("months"):
+        return "期间不同"
+    if reason := baselines.policy_change(before, after):
+        return reason
+    if not baselines.same_version(before, after):
+        return "指标口径不同"
+    if original.get("isolation", {}).get("conditions", []) != current.get("isolation", {}).get("conditions", []):
+        return "隔离条件不同"
+    return baselines.scope_change(original, current)
 
 
 def attach_verdicts(db, run):
@@ -89,24 +99,28 @@ def attach_verdicts(db, run):
     rows = {(metric, row["bucket"]): row for metric, result in run["metrics"].items()
             for row in result.get("rows", [])}
     pending = {}
-    for item in db.execute("""SELECT v.*, r.result FROM human_verdicts v JOIN runs r ON r.id=v.run_id
+    for item in db.execute("""SELECT v.*, CASE WHEN v.run_id<>? THEN json_remove(r.result, '$.issues') END AS result
+            FROM human_verdicts v JOIN runs r ON r.id=v.run_id
             WHERE v.run_id<=? AND (v.run_id=? OR
             (r.mode=? AND json_extract(r.result,'$.workbook_key')=?)) ORDER BY v.run_id DESC""",
-            (run["id"], run["id"], run["mode"], run.get("workbook_key"))):
+            (run["id"], run["id"], run["id"], run["mode"], run.get("workbook_key"))):
         key = metric, bucket = item["metric"], item["bucket"]
         row = rows.get(key)
-        if item["run_id"] != run["id"] and item["verdict"] == "已修复" and run["created"] > item["created"]:
-            earlier = json.loads(item["result"])
-            if metric in run["rules"] and earlier.get("months") == run.get("months"):
-                changed = not comparable_retest(earlier, run, metric)
-                if not row or changed or row["status"] in ("报表缺行", "重算缺行"):
-                    run.setdefault("unverifiable", []).append({"original": item["run_id"], "metric": metric,
-                        "bucket": bucket, "status": "无法复验", "reason": "口径或隔离条件变化" if changed else "缺少可核对的分组"})
-                    continue
-        if row is None:
-            continue
         own = item["run_id"] == run["id"]
-        if not own and (run["created"] <= item["created"] or not comparable_retest(json.loads(item["result"]), run, metric)):
+        if not own:
+            if run["created"] <= item["created"]:
+                continue
+            earlier = json.loads(item["result"])
+            if metric not in run["rules"] or earlier.get("months") != run.get("months"):
+                continue
+            reason = retest_mismatch(earlier, run, metric)
+            if item["verdict"] == "已修复" and (reason or not row or row["status"] in ("报表缺行", "重算缺行", "基线缺组")):
+                run.setdefault("unverifiable", []).append({"original": item["run_id"], "metric": metric,
+                    "bucket": bucket, "status": "无法复验", "reason": reason or "缺少可核对的分组"})
+                continue
+            if reason:
+                continue
+        if row is None:
             continue
         field = "judgment" if own else "previous_judgment"
         row.setdefault(field, {k: item[k] for k in ("run_id", "verdict", "note", "created")})
@@ -119,7 +133,18 @@ def attach_verdicts(db, run):
             row["retest"] = {"original": item["run_id"], "run_id": run["id"],
                              "status": "已复验" if row["status"] == "通过" else "复验未通过"}
     if pending:
-        for saved in db.execute("""SELECT id,created,result FROM runs WHERE id>? AND mode=?
+        # A later edit to the original verdict starts a new chain.
+        for link in db.execute("""SELECT t.*, r.created FROM run_retests t JOIN runs r ON r.id=t.run_id
+                WHERE original_id=? ORDER BY t.run_id DESC""", (run["id"],)):
+            key = link["metric"], link["bucket"]
+            if key in pending and link["created"] > pending[key][1]:
+                row, _ = pending.pop(key)
+                row["retest"].update(run_id=link["run_id"], status=link["status"])
+                if link["reason"]:
+                    row["retest"]["reason"] = link["reason"]
+    if pending:
+        # Older databases have the run and annotation but no materialized retest link.
+        for saved in db.execute("""SELECT id,created,json_remove(result, '$.issues') AS result FROM runs WHERE id>? AND mode=?
                 AND json_extract(result,'$.workbook_key')=? ORDER BY id DESC""",
                 (run["id"], run["mode"], run.get("workbook_key"))):
             later = json.loads(saved["result"])
@@ -128,9 +153,13 @@ def attach_verdicts(db, run):
                 if saved["created"] <= marked or metric not in later["rules"] or later.get("months") != run.get("months"):
                     continue
                 found = next((r for r in later["metrics"][metric].get("rows", []) if r["bucket"] == bucket), None)
-                comparable = comparable_retest(run, later, metric) and found and found["status"] not in ("报表缺行", "重算缺行")
-                status = ("已复验" if found["status"] == "通过" else "复验未通过") if comparable else "无法复验"
-                row["retest"].update(run_id=saved["id"], status=status)
+                reason = retest_mismatch(run, later, metric)
+                if not found or found["status"] in ("报表缺行", "重算缺行", "基线缺组"):
+                    reason = reason or "缺少可核对的分组"
+                if reason:
+                    row["retest"].update(run_id=saved["id"], status="无法复验", reason=reason)
+                else:
+                    row["retest"].update(run_id=saved["id"], status="已复验" if found["status"] == "通过" else "复验未通过")
                 del pending[metric, bucket]
             if not pending:
                 break
@@ -166,7 +195,7 @@ def historical_baseline(db, current, mode):
     current["rule_changes"] = []
     links = current["group_baselines"] = {k: {} for k in current["rules"]}
     inspected = set()
-    for saved in db.execute("""SELECT id, result FROM runs WHERE mode=? AND name=?
+    for saved in db.execute("""SELECT id, json_remove(result, '$.issues') AS result FROM runs WHERE mode=? AND name=?
                                ORDER BY id DESC""", (mode, current["name"])):
         if not any(pending.values()):
             break

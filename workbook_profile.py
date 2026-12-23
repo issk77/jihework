@@ -147,9 +147,10 @@ class Overview:
         self.anchor = None
 
     def sample(self, field, problem, row, value):
-        return {**self.cell_info(self.item, row, field, value, problem),
+        cell = self.cell_info(self.item, row, field, value, problem)
+        return {**cell,
                 "role": self.role, "severity": "提示", "metrics": [], "isolated": False,
-                "condition": " · ".join(("提示", self.item["sheet"], field, problem)),
+                "condition": " · ".join(("提示", cell["sheet"], field, problem)),
                 "action": "核实原值、归属和纳入范围"}
 
     def hit(self, title, field, row, value, *, count=1, note=""):

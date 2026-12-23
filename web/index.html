@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>指标口径稽核</title>
+  <title>指标稽核</title>
   <link rel="stylesheet" href="/style.css">
   <script src="/report.js" defer></script>
   <script src="/app.js" defer></script>
@@ -22,6 +22,7 @@
         <small>管理</small>
         <button type="button" id="manage-metrics"><i class="icon rows-icon"></i>指标管理</button>
         <button type="button" id="cloud-settings"><i class="icon cloud-icon"></i>模型设置</button>
+        <a href="/" id="guide-open">使用说明</a>
       </nav>
       <div class="rail-bottom">
         <span><i class="icon device-icon"></i>本机工作台</span>
@@ -31,7 +32,7 @@
   <main>
     <section class="hero" id="workspace" tabindex="-1">
       <div><p class="crumb">工作空间 <span>/</span> <span id="screen-name">工作台</span></p>
-      <h1>指标口径稽核工作台</h1></div>
+      <h1>指标稽核工作台</h1></div>
       <div class="toolbar">
         <button type="button" id="theme" aria-label="切换深浅配色"><i class="icon moon-icon"></i><span>深色</span></button>
       </div>
@@ -53,7 +54,7 @@
       <div class="section-title"><h2 id="metric-title">新增指标</h2><button type="button" id="metric-close">关闭</button></div>
       <form id="metric-draft">
         <label>指标名<input name="label" required maxlength="60" placeholder="每月客单价"></label>
-        <label>口径描述<textarea name="description" required maxlength="3000" rows="4" placeholder="按下单时间归月，已支付订单商品金额之和除以去重订单数，不扣优惠、退款，不含运费。"></textarea></label>
+        <label>计算规则描述<textarea name="description" required maxlength="3000" rows="4" placeholder="按下单时间归月，已支付订单商品金额之和除以去重订单数，不扣优惠、退款，不含运费。"></textarea></label>
         <label>粒度<select name="grain"><option>月份</option><option>品类</option></select></label>
         <label>报表列名<input name="column" required maxlength="80" placeholder="客单价(元)"></label>
         <p class="mapping-note">将上述内容和表结构发送给已配置的模型，不发送工作簿数据。仅支持按月或品类的单层汇总。</p>
@@ -62,7 +63,7 @@
       <section id="metric-review" hidden>
         <h3>审核 SQL 全文</h3>
         <pre id="metric-sql"></pre>
-        <p class="check-list">批准后，这条 SQL 将成为本地重算基准。工作台只检查查询结构和读取权限，业务口径是否正确取决于你的人工审核。发现问题请修改描述并重新起草。</p>
+        <p class="check-list">批准后，这条 SQL 将成为本地重算基准。工作台只检查查询结构和读取权限，业务计算规则是否正确取决于你的人工审核。发现问题请修改描述并重新起草。</p>
         <button type="button" id="metric-preview">在当前工作簿试算</button>
         <div id="metric-sample" role="status"></div>
         <div id="metric-confirmations"></div>
@@ -98,7 +99,8 @@
     </dialog>
     <dialog id="import-dialog">
       <form id="import-form">
-        <h2>添加数据与口径</h2>
+        <h2>新建稽核</h2>
+        <ol class="steps" aria-label="稽核进度"><li aria-current="step">① 选文件</li><li>② 确认</li><li>③ 运行</li></ol>
         <p id="explore-import" class="check-list" hidden></p>
         <label id="file-drop">选择文件或拖放到这里
           <input id="source-files" type="file" multiple accept=".xlsx,.xlsm,.xls,.xlsb,.xltx,.xltm,.csv,.tsv">
@@ -112,10 +114,10 @@
         <details id="extra-document"><summary>补充指标文档（可选）</summary>
           <p>支持 UTF-8 的 Markdown 和纯文本。每项用“指标名：说明”或二级标题。同名条目替换工作簿中的定义。</p>
           <input id="doc-file" type="file" accept=".md,.txt" aria-label="选择指标文档">
-          <textarea id="doc-text" aria-label="口径说明" rows="6" maxlength="16000" placeholder="月份归属：按下单时间归属&#10;GMV：不含运费，扣除优惠和截至月末的退款&#10;有效订单数：按订单号去重"></textarea>
+          <textarea id="doc-text" aria-label="计算规则说明" rows="6" maxlength="16000" placeholder="月份归属：按下单时间归属&#10;GMV：不含运费，扣除优惠和截至月末的退款&#10;有效订单数：按订单号去重"></textarea>
           <p>支持 GMV、有效订单数、下单转化率、销量、月份归属和品类。</p>
         </details>
-        <label id="model-option" class="check" hidden><input type="checkbox" id="model"><span>使用模型解析口径和生成 SQL（会发送口径文档、规则和字段结构）<br><span id="model-target"></span></span></label>
+        <label id="model-option" class="check" hidden><input type="checkbox" id="model"><span>使用模型解析计算规则和生成 SQL（会发送计算规则文档、规则和字段结构）<br><span id="model-target"></span></span></label>
         <p class="form-error" id="import-error" role="alert"></p>
         <div class="actions"><button type="button" id="cancel-import">取消</button><button class="primary" type="submit" id="import-submit">读入数据</button></div>
       </form>
@@ -126,20 +128,106 @@
           <h2 id="resume-name">导入第一批数据</h2>
           <p id="resume-note">可同时选择多份明细和业务报表。指标文档可以单独提供。</p>
         </div>
+        <button id="try-demo" type="button">用示例数据试跑</button>
         <button id="resume-open" class="primary" type="button">选择工作簿</button>
       </div>
       <div class="workflow">
-        <article><b>01</b><h3>识别口径</h3><p>查看字段映射与文档原句，确认去重、状态和时间口径。</p></article>
-        <article><b>02</b><h3>交叉核对</h3><p>用明细重算报表，可同时核验业务 SQL 的分组结果。</p></article>
-        <article><b>03</b><h3>定位偏差</h3><p>对比历次口径和数值，追踪异常订单，导出风险清单。</p></article>
+        <article><b>01</b><h3>选文件</h3><p>读入明细和报表，可补充指标文档。</p></article>
+        <article><b>02</b><h3>确认</h3><p>选择月份和指标，确认文档里没写清的规则。</p></article>
+        <article><b>03</b><h3>运行</h3><p>查看哪些组对不上，再核对原因和明细行。</p></article>
       </div>
     </section>
     <section class="panel" id="input-section" hidden></section>
+    <section class="panel" id="rules-section" hidden>
+      <div class="section-title"><div><h2>② 确认期间与指标</h2><p id="rules-note">核对原文，勾选本次运行的指标。</p></div></div>
+      <div id="period-panel" class="baseline-options"></div>
+      <div id="rule-list" class="rule-list"></div>
+      <details id="advanced"><summary>高级设置</summary>
+      <div id="advanced-mapping"></div>
+      <details id="status-panel"><summary>订单状态映射（可选）</summary>
+        <p>每行填写一组原值和规范值，用等号分隔。匹配时忽略大小写与全半角差异。未配置的状态保留原值。请在指标计算规则中填写规范值。</p>
+        <div id="raw-status"></div>
+        <textarea id="state-map" rows="3" maxlength="8000" placeholder="1=已支付&#10;2=已取消&#10;3=已退款"></textarea>
+      </details>
+      <details id="timing"><summary>业务时点与时区（选填）</summary>
+        <p>按源数据所在时区记录，空白项显示未提供。此处不转换时间或改变退款规则。</p>
+        <div class="rule-fields">
+          <label>数据快照时点<input data-time="snapshot" type="datetime-local"></label>
+          <label>退款截止时点<input data-time="refund" type="datetime-local"></label>
+          <label>状态时点<input data-time="status" type="datetime-local"></label>
+          <label>跨期退款笔数提醒阈值（%）<input type="number" id="refund-threshold" min="0" max="100" step="any" value="5" required></label>
+          <label>时区<input data-time="timezone" maxlength="64" placeholder="例如 Asia/Shanghai"></label>
+        </div>
+      </details>
+      <label class="check"><input id="strict-evidence" type="checkbox">缺少依据时不计算该指标，只记录算不了的原因</label>
+      <details id="business-panel"><summary>核验业务报表 SQL（可选）</summary>
+        <p>粘贴已适配下方表结构的只读 SQLite 查询，每个分组一行，返回 bucket、value 两列。月份用 YYYY-MM。原文随运行记录保存在本机历史库，请勿粘贴密钥。报告保留指纹及最多 20 组差异样例。</p>
+        <details><summary>可查询的表和字段</summary><pre id="sql-schema"></pre></details>
+        <div id="business-inputs"></div>
+      </details>
+      <details class="baseline-options" id="baseline-options"><summary>标准值设置与导出 · 自动历史</summary>
+        <div class="actions">
+          <label>对比方式<select id="baseline-type">
+            <optgroup label="对比标准值">
+              <option value="history">自动历史</option>
+              <option value="snapshot">已冻结快照</option><option value="external">自选标准值文件</option>
+              <option value="business">业务 SQL 结果</option>
+            </optgroup>
+            <optgroup label="计算规则检查">
+              <option value="cloud">计算规则可复现性检查（模型独立实现）</option>
+            </optgroup>
+          </select></label>
+          <label id="standard-field">标准值类型<select id="standard" aria-describedby="standard-note">
+            <option value="exact">期望值</option><option value="interval">标准范围（区间）</option><option value="threshold">单侧标准（阈值）</option>
+          </select></label>
+          <label id="direction-field" hidden>限制方向<select id="direction">
+            <option value="minimum">标准下限（不低于）</option><option value="maximum">标准上限（不高于）</option>
+          </select></label>
+          <button type="button" id="baseline-preview">预览所选标准值</button>
+          <button type="button" id="baseline-export">导出检查结果 Excel</button>
+        </div>
+        <p class="mapping-note" id="standard-note" hidden></p>
+        <div class="rule-fields" id="half-widths" hidden></div>
+        <p id="check-note">模型按同一计算规则独立生成 SQL，工作台逐组核对模型值和本地按规则算出的值。两者一致时，首次检查不会因模型实现产生漂移。有差异时，请在报告的「覆盖范围与计算规则依据」查看详情。该检查不能作为独立业务证据。</p>
+        <p id="cache-note">首次检查每份文件调用一次模型。服务重启后仍可复用结果。切换排除行后，当前按规则算出的值可能与首次检查不同。更改计算规则后需重新检查。</p>
+        <label id="snapshot-field" hidden>已冻结快照<select id="snapshot-id"></select></label>
+        <div id="baseline-fields"></div>
+        <template id="baseline-picker">
+          <div class="baseline-picker">
+            <label><span>标准值 Excel 本机路径</span>
+              <input type="text" placeholder="D:\数据\标准值.xlsx" spellcheck="false" autocomplete="off">
+            </label>
+            <input type="file" hidden accept=".xlsx,.xlsm,.xls,.xlsb,.xltx,.xltm">
+            <button type="button">选择标准值文件</button>
+            <button type="button" class="map-baseline">读取表头与复用映射</button>
+            <div class="baseline-map"></div>
+            <div class="rule-fields baseline-meta">
+              <label>提供方<input data-meta="provider" maxlength="100" placeholder="如财务部"></label>
+              <label>版本或日期<input data-meta="version" maxlength="100" placeholder="如 2026-12-01"></label>
+              <label>标准值备注<input data-meta="note" maxlength="500"></label>
+            </div>
+          </div>
+        </template>
+        <p>粘贴路径或选择文件后自动切换到自选标准值。选择的副本仅暂存于本机，服务退出后清除。标准月报和品类表自动识别，其他版式请读取表头后选择列。</p>
+        <div id="baseline-summary" role="status"></div>
+      </details>
+        <label>每组显示的明细行数<input id="top-n" type="number" min="1" max="50" value="20" required></label>
+      <label class="check"><input type="checkbox" id="review-hints">运行前逐行查看提示并选择要排除的行</label>
+      <small>默认保留所有行。发现警告或算不了的问题时，会自动打开核对窗口。</small>
+      </details>
+      <p id="batch-note" class="mapping-note" hidden></p>
+      <div id="batch-results" role="status"></div>
+      <div class="run-bar">
+        <strong id="run-ready" role="status">③ 运行</strong>
+        <button type="button" id="run" class="primary">运行校验</button>
+      </div>
+      <p class="form-error" id="run-error" role="alert"></p>
+    </section>
     <details class="panel" id="whole-book" hidden>
       <summary>AI 数据探索 · 整本 Excel</summary>
       <div class="section-title"><p id="whole-target"></p><button id="whole-settings" type="button">切换模型</button></div>
       <p id="explore-source" class="mapping-note" hidden></p>
-      <label>希望模型分析什么？<textarea id="whole-question" rows="4" maxlength="1500">分析各工作表的业务含义，检查指标口径、重复计数和异常数据，并列出证据与核对建议。</textarea></label>
+      <label>希望模型分析什么？<textarea id="whole-question" rows="4" maxlength="1500">分析各工作表的业务含义，检查指标计算规则、重复计数和异常数据，并列出证据与核对建议。</textarea></label>
       <p>发送全部工作表的非空行，包含隐藏表、未映射表、标识符和可能的敏感内容，不做脱敏。现代 Excel 还包括单元格公式和已有缓存值。不会上传文件附件、宏、图片、批注或本机路径。</p>
       <button id="whole-preview" type="button">本机预览发送范围</button>
       <div id="whole-confirm" hidden>
@@ -153,73 +241,10 @@
         <details id="whole-context"><summary>查看问题和模型信息</summary><p id="whole-source"></p></details>
       </section>
     </details>
-    <section class="panel" id="rules-section" hidden>
-      <div class="section-title"><div><h2>确认口径</h2><p id="rules-note">核对原文，勾选本次运行的指标。</p></div></div>
-      <details id="status-panel"><summary>订单状态映射（可选）</summary>
-        <p>每行填写一组原值和规范值，用等号分隔。匹配时忽略大小写与全半角差异。未配置的状态保留原值。请在指标口径中填写规范值。</p>
-        <div id="raw-status"></div>
-        <textarea id="state-map" rows="3" maxlength="8000" placeholder="1=已支付&#10;2=已取消&#10;3=已退款"></textarea>
-      </details>
-      <div id="period-panel" class="baseline-options"></div>
-      <details id="timing"><summary>业务时点与时区（选填）</summary>
-        <p>按源数据所在时区记录，空白项显示未提供。此处不转换时间或改变退款规则。</p>
-        <div class="rule-fields">
-          <label>数据快照时点<input data-time="snapshot" type="datetime-local"></label>
-          <label>退款截止时点<input data-time="refund" type="datetime-local"></label>
-          <label>状态时点<input data-time="status" type="datetime-local"></label>
-          <label>时区<input data-time="timezone" maxlength="64" placeholder="例如 Asia/Shanghai"></label>
-        </div>
-      </details>
-      <label class="check"><input id="strict-evidence" type="checkbox">无依据即阻断，缺少关键字段依据的指标只记录未完成原因</label>
-      <div id="rule-list" class="rule-list"></div>
-      <details id="business-panel"><summary>核验业务报表 SQL（可选）</summary>
-        <p>粘贴已适配下方表结构的只读 SQLite 查询，每个分组一行，返回 bucket、value 两列。月份用 YYYY-MM。原文仅在本次工作台运行期间保留，请勿粘贴密钥。报告保留指纹及最多 20 组差异样例。</p>
-        <details><summary>可查询的表和字段</summary><pre id="sql-schema"></pre></details>
-        <div id="business-inputs"></div>
-      </details>
-      <details class="baseline-options" id="baseline-options" open><summary>基线设置与导出 · 自动历史</summary>
-        <div class="actions">
-          <label>对比方式<select id="baseline-type">
-            <optgroup label="对比基线">
-              <option value="history">自动历史</option>
-              <option value="snapshot">已冻结快照</option><option value="external">自选基线文件</option>
-              <option value="business">业务 SQL 结果</option>
-            </optgroup>
-            <optgroup label="口径检查">
-              <option value="cloud">口径可复现性检查（模型独立实现）</option>
-            </optgroup>
-          </select></label>
-          <button type="button" id="baseline-preview">预览所选基线</button>
-          <button type="button" id="baseline-export">导出检查结果 Excel</button>
-        </div>
-        <p id="check-note">模型按同一口径独立生成 SQL，工作台逐组核对模型值和本地重算值。两者一致时，首次检查不会因模型实现产生漂移。有差异时，请在报告的「覆盖范围与口径依据」查看详情。该检查不能作为独立业务证据。</p>
-        <p id="cache-note">首次检查每份文件调用一次模型。服务重启后仍可复用结果。切换隔离行后，当前重算值可能与首次检查不同。更改口径后需重新检查。</p>
-        <label id="snapshot-field" hidden>已冻结快照<select id="snapshot-id"></select></label>
-        <div id="baseline-fields"></div>
-        <template id="baseline-picker">
-          <div class="baseline-picker">
-            <label><span>基线 Excel 本机路径</span>
-              <input type="text" placeholder="D:\数据\基线.xlsx" spellcheck="false" autocomplete="off">
-            </label>
-            <input type="file" hidden accept=".xlsx,.xlsm,.xls,.xlsb,.xltx,.xltm">
-            <button type="button">选择基线文件</button>
-          </div>
-        </template>
-        <p>粘贴路径或选择文件后自动切换到自选基线。选择的副本仅暂存于本机，服务退出后清除。月度表需含月份和指标列，品类表需含品类和销量列。</p>
-        <div id="baseline-summary" role="status"></div>
-      </details>
-      <p id="batch-note" class="mapping-note" hidden></p>
-      <div id="batch-results" role="status"></div>
-      <div class="run-bar">
-        <label>每组下钻条数<input id="top-n" type="number" min="1" max="50" value="20" required></label>
-        <button type="button" id="run" class="primary">运行校验</button>
-      </div>
-      <p class="form-error" id="run-error" role="alert"></p>
-    </section>
     <section class="panel" id="results" hidden aria-live="polite"></section>
     <dialog id="freeze-dialog" aria-labelledby="freeze-title">
       <form id="freeze-form">
-        <h2 id="freeze-title">冻结为基线快照</h2>
+        <h2 id="freeze-title">冻结为标准值快照</h2>
         <p id="freeze-details"></p>
         <label>确认人<input id="freeze-by" required maxlength="80"></label>
         <label>备注（选填）<textarea id="freeze-note" maxlength="500"></textarea></label>
@@ -229,14 +254,14 @@
     </dialog>
     <dialog id="issue-dialog" aria-labelledby="issue-title">
       <h2 id="issue-title">核对行级问题</h2>
-      <p>默认保留全部行，阻断项会影响对应指标。可按条件或单行选择隔离，所选整行将从本次所有指标中排除。原文件保持不变。</p>
+      <p>默认保留全部行，严重问题会导致对应指标算不了。可按条件或逐行排除，排除这些行会影响本次所有指标。原文件保持不变。</p>
       <div id="issue-options"></div>
       <div id="issue-table"></div>
       <form method="dialog" class="actions">
         <button value="stop">中止</button>
         <button value="map">修正映射</button>
-        <button value="keep">不隔离，查看结果</button>
-        <button class="primary" id="isolate" value="isolate" disabled>隔离所选行并继续</button>
+        <button value="keep">保留全部行，查看结果</button>
+        <button class="primary" id="isolate" value="isolate" disabled>排除这些行并继续</button>
       </form>
     </dialog>
     <dialog id="verdict-dialog" aria-labelledby="verdict-title">
@@ -259,10 +284,52 @@
           <h2 id="history-dialog-title">运行历史</h2>
           <button type="button" id="history-close">关闭</button>
         </div>
-        <p>仅显示本次工作台启动后的记录。刷新页面会保留，关闭工作台服务后清空。需要留存的报告请先下载。</p>
+        <p>默认永久保存在本机。清理前自动备份，保留有标注、复验关联、冻结快照、业务 SQL 或复核记录的运行。</p>
+        <div class="actions">
+          <label>至少保留最近几条<input type="number" id="history-keep" min="1" max="100000" value="100"></label>
+          <button type="button" id="history-cleanup">预览清理</button>
+        </div>
+        <p role="status" id="cleanup-status"></p>
         <div id="history-large"><div id="history-list"><p>暂无记录。</p></div></div>
       </dialog>
     </section>
   </main>
+  <dialog id="guide-dialog" open aria-labelledby="guide-title">
+    <div class="guide-body">
+      <h2 id="guide-title">使用说明</h2>
+      <p>这个工作台用来核对报表数字对不对：把业务明细数据导进来，它按计算规则重新算一遍，和报表上的值逐组对比，告诉你哪些对得上、哪些对不上、差多少、最可能是什么原因。所有计算都在本机完成，数据不外传。</p>
+      <h3>三步完成一次核对</h3>
+      <ol>
+        <li><b>选文件</b>：点「新建稽核」，拖入或选择 Excel / CSV 文件，也可以粘贴本机文件路径。第一次用可以先点「用示例数据试跑」熟悉流程。</li>
+        <li><b>确认</b>：核对要算的月份和指标。带「沿用上次确认」的项目不用重复勾选；改过取值时需要重新确认。列映射、业务时点、标准值、SQL 等专业设置都在「高级设置」里，识别正常时不用动。</li>
+        <li><b>运行</b>：点「运行校验」。如果给某个指标设了允许误差，运行前会汇总列出来请你核对，确认设对了指标再继续。</li>
+      </ol>
+      <h3>怎么看报告</h3>
+      <ul>
+        <li>报告顶部先给结论：多少组对得上、多少组对不上、多少组算不了。</li>
+        <li>对不上的组会生成原因卡片，写明差多少、最可能的原因和证据数字。原因卡片是排查线索，不是定论，卡片下方的保留说明也要看。</li>
+        <li>点「查看这组证据」可以看维度分解：差额主要来自哪个状态、哪个分类。点「导出本组全部行」可以把纳入和排除的明细行导出成 Excel，逐行核对。</li>
+        <li>专业明细（指标结果、对账明细、覆盖范围、数据质量）都在结论下方，默认折叠，需要时展开。</li>
+      </ul>
+      <h3>几个词的意思</h3>
+      <ul>
+        <li><b>标准值</b>：应该对上的目标值，也可以是标准范围或上下限。</li>
+        <li><b>允许误差</b>：差额在这个范围内也算对得上；按指标分别设置。</li>
+        <li><b>算不了</b>：缺数据或规则不明确，暂时无法判断的组，需要先补齐再跑。</li>
+        <li><b>排除这些行</b>：把有问题的明细行（如负数量、零价格）排除后再算。</li>
+      </ul>
+      <h3>其他</h3>
+      <ul>
+        <li>每次运行都会保存在「运行历史」里，关掉重开还在；可以给对不上的组加标注，方便复验。</li>
+        <li>报告可以导出 Markdown 或 HTML；对账明细可以导出筛选后的 Excel。</li>
+        <li>这份说明之后可以从左侧「使用说明」随时打开。</li>
+      </ul>
+    </div>
+    <div class="guide-foot">
+      <span></span>
+      <form method="dialog"><button type="submit" id="guide-close">开始使用</button></form>
+    </div>
+  </dialog>
+
 </body>
 </html>

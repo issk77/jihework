@@ -18,6 +18,7 @@ import agent_review
 import audit
 import audit_summary
 import diagnostics
+import source_manifest
 
 
 HEADERS = ("指标", "分组", "状态", "报表值", "重算值", "差额（报表减重算）", "原报表单元格", "证据状态", "可能原因与核对项",
@@ -84,6 +85,8 @@ def add_row(sheet, index, values, widths, number_format=None):
 def selected_rows(run, selection):
     available = {(metric, row["bucket"]): row for metric, result in run["metrics"].items()
                  for row in result.get("rows", [])}
+    if not available and run.get("issues") and selection == []:
+        return []  # All metrics blocked. The issue sheet still has exportable rows.
     if not isinstance(selection, list) or not 0 < len(selection) <= 10_000:
         raise ValueError("至少选择一行筛查结果，最多导出 10,000 行。")
     rows = []
@@ -118,7 +121,25 @@ def build_export(run, selection, review=None):
         info.column_dimensions["A"].width = 36
         info.column_dimensions["B"].width = 100
         add_context(info, run)
+        quality = run.get("quality", {})
+        if quality.get("files"):
+            sources = book.create_sheet("源文件清单")
+            sizes = (36, 14, 70, 28, 36, 22, 14, 48, 45)
+            setup_sheet(sources, "源文件清单", "行数含隔离前数据，时间范围按已解析的有效值统计。", source_manifest.HEADERS, sizes)
+            for index, record in enumerate(source_manifest.display_rows(quality), 8):
+                add_row(sources, index, record, sizes)
+            for warning in quality.get("warnings", []):
+                info.append(["数据质量警告"])
+                set_cell(info.cell(info.max_row, 2), warning)
+        for note in [card["snapshot"], card["refund_warning"], *card.get("review_notes", [])]:
+            if not note:
+                continue
+            info.append(["需核对"])
+            set_cell(info.cell(info.max_row, 2), note)
         setup_sheet(sheet, "指标对账筛查结果", context, HEADERS, widths)
+        if run.get("baseline_info", {}).get("standard"):
+            sheet["E7"], sheet["G7"] = "判定边界（原值）", "距最近边界"
+            sheet.column_dimensions["E"].width = 28
         # Stable B:Q layout for existing imports. Keep supporting columns accessible.
         for col in "HJLMNPQ":
             sheet.column_dimensions[col].hidden = True
@@ -139,6 +160,8 @@ def build_export(run, selection, review=None):
             sheet.row_dimensions[4].height = 45
         if issues := run.get("issues"):
             problems = book.create_sheet("行级问题")
+            if not rows:
+                book.active = problems
             sizes = (12, 25, 12, 18, 30, 24, 32, 12)
             setup_sheet(problems, "全量行级问题（不随分组筛选）", notice or "未隔离任何行。", (
                 "级别", "工作表", "单元格", "字段", "原值", "问题", "建议动作", "已隔离"), sizes)
@@ -158,12 +181,13 @@ def build_export(run, selection, review=None):
             states = "、".join(dict.fromkeys(item["state"] for item in candidates))
             reasons = "\n".join(f"{item['title']}（{item['id']}）" for item in candidates)
             if row["difference"] is not None:
-                difference = float(row["difference"]) if definitions[metric]["precision"] else int(row["difference"])
+                difference = float(row["difference"]) if definitions[metric]["precision"] else int(Decimal(row["difference"]))
             else:
                 difference = None
             current, previous = row.get("judgment", {}), row.get("previous_judgment")
             add_row(sheet, index, (
-                definitions[metric]["label"], row["bucket"], row["status"], row["reported"], row["expected"], difference,
+                definitions[metric]["label"], row["bucket"], row.get("outcome", row["status"]),
+                row["bounds"]["label"] if row.get("bounds") else row["reported"], row["expected"], difference,
                 "\n".join(row["cells"]), states, reasons, current.get("verdict"), current.get("note"),
                 f"#{previous['run_id']} {previous['verdict']} {previous['note']}" if previous else None,
                 accepted.get(metric),
@@ -286,6 +310,16 @@ def baseline_bytes(run):
         else:
             info.append(["隔离", isolation_notice(run) or "未隔离"])
         add_context(info, run)
+        quality = run.get("quality", {})
+        if quality.get("files"):
+            sources = book.create_sheet("源文件清单")
+            sizes = (36, 14, 70, 28, 36, 22, 14, 48, 45)
+            setup_sheet(sources, "源文件清单", "行数含隔离前数据，时间范围按已解析的有效值统计。", source_manifest.HEADERS, sizes)
+            for index, record in enumerate(source_manifest.display_rows(quality), 8):
+                add_row(sources, index, record, sizes)
+            for warning in quality.get("warnings", []):
+                info.append(["数据质量警告"])
+                set_cell(info.cell(info.max_row, 2), warning)
         book.save(stream)
         return stream.getvalue()
 
@@ -297,6 +331,11 @@ def add_context(sheet, run):
         set_cell(sheet.cell(row, 2), text)
 
     append("稽核期间", period_text(run))
+    for label, value in audit.provenance_lines(run):
+        append(label, value)
+    for risk in run.get("risks", []):
+        if risk.get("scope"):
+            append(risk["title"], risk["scope"])
     for fmt in audit.format_labels(run):
         append("解析格式", fmt)
     for key, scope in run.get("period", {}).get("metrics", {}).items():
@@ -311,7 +350,8 @@ def add_context(sheet, run):
     for key, result in run["metrics"].items():
         for row in result.get("rows", []):
             if test := row.get("retest"):
-                append(test["status"], f"{key} · {row['bucket']} · 原报告 #{test['original']} · 复跑 {test.get('run_id') or '待运行'}")
+                reason = " · " + test["reason"] if test.get("reason") else ""
+                append(test["status"], f"{key} · {row['bucket']} · 原报告 #{test['original']} · 复跑 {test.get('run_id') or '待运行'}{reason}")
     if run.get("baseline_origin"):
         append("基线来源", run["baseline_origin"])
     if info := run.get("baseline_info"):
@@ -325,6 +365,8 @@ def add_context(sheet, run):
         append(label, run.get("timing", {}).get(key, "未提供"))
     definitions = run_definitions(run)
     for spec in definitions.values():
+        if limit := spec.get("tolerance"):
+            append(spec["label"] + " · 判定", f'绝对容差 {limit["absolute"]} · 相对容差 {limit["relative"]} · 重要性阈值 {spec["materiality"]}')
         append(spec["label"], f"单位 {spec.get('unit') or '未注明'} · 口径版本 {spec.get('version', '不可验证')}")
     if gaps := run.get("gaps"):
         append("缺少文档依据", f"{len(gaps)} 项 · " + ("已阻断相关指标" if run["strict_evidence"] else "已逐项确认"))

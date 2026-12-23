@@ -3,7 +3,7 @@ from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 import sqlite3
-from uuid import uuid4
+from hashlib import sha256
 
 
 def initial_schema(db):
@@ -49,7 +49,21 @@ def check_cache_schema(db):
     )""")
 
 
-MIGRATIONS = (initial_schema, check_cache_schema)
+def persistent_history(db):
+    # v1 already owns runs and verdicts. Keep retest evidence separate from the frozen report.
+    db.execute("""CREATE TABLE IF NOT EXISTS run_retests (
+        original_id INTEGER NOT NULL REFERENCES runs(id), run_id INTEGER NOT NULL REFERENCES runs(id),
+        metric TEXT NOT NULL, bucket TEXT NOT NULL, status TEXT NOT NULL, reason TEXT,
+        PRIMARY KEY (original_id, metric, bucket, run_id)
+    )""")
+    db.execute("CREATE INDEX IF NOT EXISTS runs_by_name ON runs(mode, name, id)")
+    db.execute("""CREATE INDEX IF NOT EXISTS runs_by_workbook
+                  ON runs(mode, json_extract(result, '$.workbook_key'), id)""")
+    db.execute("""CREATE INDEX IF NOT EXISTS runs_by_document
+                  ON runs(json_extract(result, '$.document_hash'), id)""")
+
+
+MIGRATIONS = (initial_schema, check_cache_schema, persistent_history)
 
 
 def backup(path, reason):
@@ -64,25 +78,7 @@ def backup(path, reason):
     return target
 
 
-class SessionHistory:
-    """Keep one in-memory database alive across the dashboard's request threads."""
-
-    def __init__(self):
-        self.identity = uuid4().hex
-        self.uri = f"file:audit-{self.identity}?mode=memory&cache=shared"
-        self.anchor = sqlite3.connect(self.uri, uri=True, check_same_thread=False)
-        initial_schema(self.anchor)
-        self.anchor.commit()
-
-    def close(self):
-        self.anchor.close()
-
-
 def connect(path):
-    if isinstance(path, SessionHistory):
-        db = sqlite3.connect(path.uri, uri=True)
-        db.row_factory = sqlite3.Row
-        return db
     path = Path(path).resolve()
     path.parent.mkdir(parents=True, exist_ok=True)
     db = sqlite3.connect(path)
@@ -112,7 +108,7 @@ def connect(path):
         raise ValueError(f"历史库升级失败，{error}。{recovery}") from error
 
 
-def cleanup(path, keep, confirm=False):
+def cleanup(path, keep, confirm=False, *, preview=None):
     if type(keep) is not int or not 1 <= keep <= 100000 or type(confirm) is not bool:
         raise ValueError("请指定要保留的最近运行数（1 至 100000）。")
     with closing(connect(path)) as db, db:
@@ -122,13 +118,17 @@ def cleanup(path, keep, confirm=False):
           WHERE id < COALESCE((SELECT id FROM runs ORDER BY id DESC LIMIT 1 OFFSET ?),0)
           AND id NOT IN (SELECT run_id FROM business_sql UNION SELECT run_id FROM human_verdicts
              UNION SELECT run_id FROM agent_reviews UNION SELECT run_id FROM agent_decisions
-             UNION SELECT run_id FROM baseline_snapshots)
+             UNION SELECT run_id FROM baseline_snapshots UNION SELECT run_id FROM run_retests
+             UNION SELECT original_id FROM run_retests)
           AND NOT EXISTS (SELECT 1 FROM human_verdicts h JOIN runs a ON h.run_id=a.id
-             WHERE h.verdict='已修复' AND a.id<r.id AND a.mode=r.mode
+             WHERE h.verdict='已修复' AND a.id<r.id AND h.created<r.created AND a.mode=r.mode
              AND json_extract(a.result,'$.workbook_key')=json_extract(r.result,'$.workbook_key')
-             AND json_extract(a.result,'$.months')=json_extract(r.result,'$.months'))""", (keep-1,)).fetchall()
+             AND json_extract(a.result,'$.months')=json_extract(r.result,'$.months')) ORDER BY id""", (keep-1,)).fetchall()
+        token = sha256(str([keep, *(row[0] for row in ids)]).encode()).hexdigest()
+        if confirm and preview is not None and preview != token:
+            raise ValueError("待清理记录已变动，请重新预览后确认。")
         copy = None
         if confirm and ids:
             copy = str(backup(Path(path).resolve(), "cleanup"))
             db.executemany("DELETE FROM runs WHERE id=?", ids)
-        return {"count": len(ids), "backup": copy}
+        return {"count": len(ids), "backup": copy, "preview": token}

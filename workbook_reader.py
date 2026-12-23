@@ -1,6 +1,7 @@
 """Read common Excel containers without an application or an import template."""
 
 import csv
+import operations
 from contextlib import closing, contextmanager, ExitStack
 from datetime import date, datetime
 from itertools import islice
@@ -172,8 +173,10 @@ def source_paths(raw):
         elif not path.is_file():
             raise ValueError(f"文件读取失败「{path.name}」。请检查路径和权限。")
         paths.append(path)
-    if not paths or len(paths) > 32 or len(set(paths)) != len(paths):
-        raise ValueError("请提供 1 至 32 个不同的文件，每行一个路径。")
+    if len(set(paths)) != len(paths):
+        raise ValueError("同一数据集重复选入相同路径，请移除重复文件。")
+    if not paths or len(paths) > 32:
+        raise ValueError("每次支持 1 至 32 个文件，请按数据集拆分批次，每行粘贴一个路径。")
     return paths
 
 
@@ -237,7 +240,13 @@ class MixedSheet:
         from python_calamine import CalamineError
         if self.fast is not None:
             try:
-                rows = list(self.fast.iter_rows(min_row, max_row, max_col))
+                rows = []
+                for row in self.fast.iter_rows(min_row, max_row, max_col):
+                    if len(rows) % 4096 == 0:
+                        operations.check()
+                    rows.append(row)
+            except operations.Cancelled:
+                raise
             except (ReaderFallback, CalamineError, OverflowError, ValueError, KeyError):
                 self.fast = None
             else:
@@ -255,6 +264,7 @@ class NamedSheet:
 class SourceBook:
     def __init__(self):
         self.sheet_files = {}
+        self.sheet_paths = {}
         self.sheets = {}
 
     def __iter__(self):
@@ -273,6 +283,7 @@ def open_sources(paths, *, accelerate=True):
     result = SourceBook()
     with ExitStack() as stack:
         for path in paths:
+            operations.stage("读取文件 · " + path.name)
             if path.suffix.lower() in TEXT_FORMATS:
                 sheets = [TextSheet(path)]
             else:
@@ -291,8 +302,9 @@ def open_sources(paths, *, accelerate=True):
                 if len(paths) > 1 and not isinstance(sheet, TextSheet):
                     title = path.name + " / " + title
                 if title in result.sheets:
-                    raise ValueError(f"工作表「{title}」重名，请区分文件名。")
+                    raise ValueError(f"工作表「{title}」重名，请检查是否重复选入同一文件或区分文件名。")
                 result.sheet_files[title] = path.name
+                result.sheet_paths[title] = path
                 result.sheets[title] = sheet if title == sheet.title else NamedSheet(title, sheet)
         yield result
 

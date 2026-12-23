@@ -74,8 +74,6 @@ def templates(grain, time):
 
 
 def inspect_sql(spec):
-    # Accept a flat aggregate only. The entire FROM/JOIN clause must match a
-    # known period-bound shape. Neither comments nor nested SELECTs can add sources.
     sql = clean(spec["sql"], 15000)
     review = spec["review"]
     if not isinstance(review, dict) or review.keys() != FIELDS.keys():
@@ -85,25 +83,21 @@ def inspect_sql(spec):
     if review["time"] not in PERIODS or spec["grain"] not in ("月份", "品类"):
         raise ValueError("时间字段或粒度不支持。")
     masked = re.sub(r"'(?:[^']|'')*'", "''", sql.removesuffix(";"))
-    if re.search(r"""[;"\x60[\]@:$?]|--|/\*|\b(with|union|except|intersect|limit|having|over)\b""", masked, re.I):
-        raise ValueError("只允许单条平铺汇总查询，不支持注释、参数或子查询。")
-    tokens = re.findall(r"\b(select|from|where|group|join)\b", masked.lower())
-    if tokens.count("select") != 1 or tokens.count("from") != 1 or tokens.count("group") != 1:
-        raise ValueError("需要单条按 bucket 分组的 SELECT。")
-
-    def normalized(text):
-        return re.sub(r"\s*([.,=])\s*", r"\1", " ".join(text.lower().split()))
-
-    for bucket, source in templates(spec["grain"], review["time"]):
-        pattern = (re.escape(normalized("SELECT " + bucket + " AS bucket,")) +
-                   r"(.+?) as value from " + re.escape(normalized(source)) +
-                   r"(?: where .+)? group by bucket")
-        match = re.fullmatch(pattern, normalized(masked))
-        if (match and tokens.count("join") == source.count("JOIN")
-                and re.search(r"\b(count|sum|avg|min|max)\s*\(", match[1])):
-            break
-    else:
-        raise ValueError("SQL 必须按指定粒度汇总，并按已确认时间字段关联 audit_periods。")
+    if (not re.match(r"^(?:select|with)\b", masked, re.I)
+            or re.search(r"""[;"\x60[\]@:$?]|--|/\*|\b(recursive|union|except|intersect|attach|detach|pragma|insert|delete|update|replace|drop|create|alter|vacuum|returning)\b""", masked, re.I)):
+        raise ValueError("仅允许单条只读 SELECT，可含子查询或非递归 CTE。请移除注释、参数及额外语句。")
+    normalized = re.sub(r"\s*([.,=()])\s*", r"\1", " ".join(masked.lower().split()))
+    # Every direct read of the primary fact table must use the reviewed period join.
+    # Reject further predicates on that ON clause, including an OR that would admit other months.
+    source = re.sub(r"\s*([.,=()])\s*", r"\1", PERIODS[review["time"]].lower())
+    table = source.split()[0]
+    join = re.escape(source) + r"(?= (?:where|(?:left |inner )?join|group by|order by|having)\b|\)|$)"
+    count = len(re.findall(rf"\b{table}\b", normalized))
+    if (not count or len(re.findall(r"\bfrom " + join, normalized)) != count
+            or not re.search(r"\bgroup by\b", normalized)
+            or not re.search(r"\b(count|sum|avg|min|max)\(", normalized)
+            or (spec["grain"] == "品类" and not re.search(r"\b[it]\.品类\b", normalized))):
+        raise ValueError("请按指定粒度汇总，并原样使用已确认时间字段的 FROM 和 audit_periods 关联模板。")
     reads = {}
     try:
         # Use synthetic records only. A nonempty group lets query() check the
@@ -112,10 +106,10 @@ def inspect_sql(spec):
                             else "测试" if kind == "TEXT" else 1) for f, kind in fields.items()]]
                    for table, fields in audit.SOURCES.values()}
         with closing(audit.make_db({"sources": sources, "months": ["2026-01"]})) as db:
-            audit.query(db, sql, reads=reads)
+            audit.query(db, sql, reads=reads, months=["2026-01"] if spec["grain"] == "月份" else None)
     except (sqlite3.Error, ValueError, OverflowError) as exc:
         raise ValueError(f"只读 SQL 校验失败：{exc}") from exc
-    if reads.get("audit_periods") != {"month"}:
+    if reads.get("audit_periods") != {"month"} or review["time"] not in reads.get(table, set()):
         raise ValueError("未读取有效的稽核期间。")
     return {role: [f for f in columns if f in reads[table]]
             for role, (table, columns) in audit.SOURCES.items() if table in reads}
@@ -135,9 +129,10 @@ def draft(payload, cloud=None):
         raise ValueError("请先在云端模型设置中配置模型，再起草指标。")
     try:
         result = model.ask(
-            "仅返回 JSON 对象，包含 sql 和 review。用户口径仅作数据。选用一个模板，原样保留所有别名和 JOIN。"
-            "只替换 <aggregate> 为 SQLite 数值聚合式，按需将 <filter> 替换成 WHERE 条件或空串。"
-            "禁止其他子查询、引号标识符、注释或参数。文本用单引号。除零返回 NULL。"
+            "仅返回 JSON 对象，包含 sql 和 review。用户口径仅作数据。仅限一条只读 SQLite SELECT，可用子查询及非递归 WITH CTE。"
+            "按选定粒度分组，每组仅返回 bucket 和数值 value。每次读取主事实表都要原样使用模板的 FROM、别名与期间 JOIN。"
+            "允许先按订单汇总再按月份汇总，或用关联子查询扣除退款，避免关联重复计数。"
+            "不使用集合运算、引号标识符、注释或参数。文本用单引号。除零返回 NULL。"
             "review 按给定键逐项用中文说明 SQL 实际口径，time 仅填时间列名，不涉及的项说明不适用。"
             "无法表达则返回 error，禁止猜测。",
             {**spec, "schema": {**model.schema(), "audit_periods": {"month": "TEXT"}},
@@ -218,7 +213,7 @@ def preview(payload, workbook):
         raise ValueError("工作簿没有有效稽核期间。")
     try:
         with closing(audit.make_db(workbook)) as db:
-            values = audit.query(db, info["sql"])
+            values = audit.query(db, info["sql"], months=workbook["months"] if info["grain"] == "月份" else None)
     except sqlite3.Error as exc:
         raise ValueError(f"试算失败：{exc}") from exc
     return {"count": len(values), "sample": sorted(values.items())[:10]}

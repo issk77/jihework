@@ -157,7 +157,7 @@ def exercise():
         "review": {"time": "下单时间", "states": "已支付", "dedup": "不去重",
                    "deductions": "不扣减", "formula": "商品金额（元）求和"}}
     with ThreadingHTTPServer(("127.0.0.1", 0), server.Dashboard) as http:
-        http.run_store = http.history_path = Path("history.sqlite3")
+        http.history_path = Path("history.sqlite3")
         thread = Thread(target=http.serve_forever, daemon=True)
         thread.start()
 
@@ -188,6 +188,37 @@ def exercise():
                             response["sql"].replace("=p.month", "=p.month OR 1"),
                             response["sql"].replace("AS value", "AS wrong")):
                     ask.return_value = {**response, "sql": sql}
+                    reject("metrics/draft", payload)
+                with closing(Workbook()) as sample:
+                    source = sample.active
+                    source.append(["order_id", "下单时间", "订单状态", "商品金额"])
+                    source.append(["a", "2026-01-01", "已支付", 100])
+                    source.append(["b", "2026-01-02", "已支付", 60])
+                    source.append(["c", "2026-02-01", "已支付", 999])
+                    refunds = sample.create_sheet("退款表")
+                    refunds.append(["refund_id", "order_id", "退款时间", "退款金额"])
+                    refunds.append(["r1", "a", "2026-01-15", 20])
+                    refunds.append(["r2", "a", "2026-02-02", 10])
+                    monthly = sample.create_sheet("月报")
+                    monthly.append(["月份", "净额核对值", "平均订单核对值"])
+                    monthly.append(["2026-01", 130, 80])
+                    sample.save("nested.xlsx")
+                opened = call("import", {"path": "nested.xlsx"})
+                join = " FROM orders o JOIN audit_periods p ON substr(o.下单时间,1,7)=p.month "
+                net = ("SELECT p.month AS bucket, SUM(o.商品金额-COALESCE((SELECT SUM(r.退款金额) "
+                       "FROM refunds r WHERE r.order_id=o.order_id),0)) AS value" + join + "GROUP BY bucket")
+                average = ("WITH totals AS (SELECT p.month AS m, SUM(o.商品金额) AS amt, COUNT(*) AS n" + join +
+                           "GROUP BY p.month) SELECT m AS bucket, 1.0*amt/NULLIF(n,0) AS value FROM totals")
+                for query, answer in ((net, 130), (average, 80)):
+                    ask.return_value = {**response, "sql": query}
+                    test = call("metrics/draft", payload)
+                    preview = call("metrics/preview", {"id": test["id"], "months": ["2026-01"],
+                                                       "path": "nested.xlsx", "version": opened["version"]})
+                    assert preview == {"count": 1, "sample": [["2026-01", answer]]}
+                    call("metrics/discard", {"id": test["id"]})
+                for query in (average + "; SELECT 1", net + "; DELETE FROM orders", "ATTACH 'test' AS x",
+                              average.replace("1.0*amt", "load_extension('x')"), average.replace("=p.month", "=p.month OR 1")):
+                    ask.return_value = {**response, "sql": query}
                     reject("metrics/draft", payload)
                 ask.return_value = response
                 draft = call("metrics/draft", payload)
@@ -223,6 +254,9 @@ def exercise():
                 assert metric["sql"] == draft["sql"] and len(metric["rows"]) == 1, metric
                 assert metric["rows"][0]["status"] == "通过", metric
                 assert metric["rows"][0]["expected"] == 10
+                http.reports_dir = Path.cwd() / "reports"
+                detail = call("group-export", {"run_id": result["id"], "metric": key, "bucket": "2026-01", "confirm": True})
+                assert detail["included"] == 1 and detail["reasons"] == {"期间外": 1}
                 reject_name = {**payload, "label": "重复列"}
                 try:
                     call("metrics/draft", reject_name)
@@ -273,6 +307,11 @@ def exercise():
                 assert len(call("history")) == count and current()["sql"] == response["sql"]
                 stale = call("metrics/draft", {**identity, **payload, "description": "并行修订"})
                 assert confirm(edit)["revision"] == 2
+                updated = call("import", {"path": workbook})
+                revised_result = call("run", {**run, "version": updated["version"], "rules": {key: {}}})
+                assert "无法安全分摊" in revised_result["metrics"][key]["rows"][0]["distribution_error"]
+                raw = call("group-export", {"run_id": revised_result["id"], "metric": key, "bucket": "2026-01", "confirm": True})
+                assert raw["included"] == 1 and "留空" in raw["note"]
                 rejected("metrics/approve", {"id": stale["id"], "confirmed": dict.fromkeys(stale["checks"], True)})
                 call("metrics/discard", {"id": stale["id"]})
                 rejected("metrics/change", {**identity, "status": "disabled"})
@@ -301,10 +340,26 @@ def exercise():
                 from openpyxl import load_workbook
                 changed = load_workbook(workbook)
                 changed["月报"]["B2"] = 12
+                changed["订单主表"].append(["b", "2026-02-01", "已支付", 998])
                 changed.save(workbook)
                 changed.close()
                 imported = call("import", {"path": workbook})
                 revised = call("run", {**run, "version": imported["version"], "rules": both["rules"]})
+                assert all(revised["metrics"][k]["rows"] for k in both["rules"])
+                feb = call("run", {**run, "months": ["2026-02"], "version": imported["version"], "rules": both["rules"]})
+                assert all("按下单时间" in feb["metrics"][k]["blocked"] for k in both["rules"])
+                for sql, label, column, expected in ((net, "净额核对", "净额核对值", 130),
+                                                     (average, "平均订单核对", "平均订单核对值", 80)):
+                    ask.return_value = {**response, "sql": sql}
+                    approved = confirm(call("metrics/draft", {**payload, "label": label, "column": column}))
+                    refreshed = call("import", {"path": "nested.xlsx"})
+                    nested = call("run", {**run, "path": "nested.xlsx", "version": refreshed["version"],
+                                          "rules": {approved["key"]: {}}})
+                    item = nested["metrics"][approved["key"]]
+                    assert item["sql"] == sql
+                    actual, = item["rows"]
+                    assert actual["expected"] == expected and actual["status"] == "通过"
+                    assert audit.run_definitions(nested)[approved["key"]]["sql_hash"] == audit.fingerprint(sql)
         finally:
             http.shutdown()
             thread.join()

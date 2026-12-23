@@ -1,6 +1,7 @@
 """Shared decisions and display values. Never modify the recorded audit."""
 from collections import Counter, defaultdict
 from decimal import Decimal, ROUND_HALF_UP
+from math import isfinite, ulp
 
 import audit
 import evidence
@@ -112,6 +113,45 @@ def examples(values):
     return "、".join(values[:3]) + (f" 等 {len(values)} 项" if len(values) > 3 else "")
 
 
+def rounding_note(rows):
+    # Report the stored value only. A rounding boundary is a clue, not a diagnosis.
+    for row in rows:
+        if abs(Decimal(row["difference"])) != Decimal("0.01"):
+            continue
+        for field, label in (("expected", "重算"), ("reported", "报表")):
+            value = row.get(field)
+            if not isinstance(value, float):
+                continue
+            cents = abs(value) * 100
+            if isfinite(cents) and abs(cents % 1 - 0.5) <= min(2 * ulp(cents), 1e-6):
+                return (f'GMV · {row["bucket"]} 相差 0.01，{label}原值 {value} 接近半分舍入边界。'
+                        '请核对原始精度，以及逐笔舍入与汇总后舍入的差别。')
+    return ""
+
+
+def review_notes(run, spec, result, wrong):
+    label = spec["label"]
+    business = result.get("sql_checks", {}).get("business", {})
+    if "error" in business:
+        yield f"{label} 的业务 SQL 未能完成核验，请查看 SQL 检查详情。"
+    elif business:
+        conflicts = []
+        for key, source in (("rule", "确认口径"), ("report", "Excel")):
+            check = business.get(key, {})
+            if check.get("different"):
+                conflicts.append(f'与{source}有 {check["different"]}/{check["total"]} 组不一致')
+        if conflicts:
+            yield f"{label} 的业务 SQL " + "，".join(conflicts) + "。请核对 SQL 的筛选和分组条件。"
+    if (result.get("cloud_baseline") or {}).get("findings"):
+        yield f"{label} 的模型 SQL 与本地重算有差异，请核对首次检查的规则和 SQL。"
+    period = run.get("period", {})
+    if (run["mode"] == "excel" and spec.get("grain") == "品类"
+            and (period.get("excluded") or period.get("excluded_report"))):
+        yield f'{label} 仅重算了 {examples(run["months"])}。品类报表没有月份列，请确认合计覆盖相同期间。'
+    if spec["key"] == "gmv" and spec["precision"] == 2 and (note := rounding_note(wrong)):
+        yield note
+
+
 def conclusion(run, proofs=None):
     definitions = audit.run_definitions(run)
     covered, blocked, missing, top, policies = [], [], [], [], []
@@ -119,6 +159,7 @@ def conclusion(run, proofs=None):
     awaiting = 0
     gaps = defaultdict(list)
     unfinished, problems = [], []
+    notes = []
     candidates = defaultdict(list)
     if proofs is None:
         proofs = evidence.for_report(run)
@@ -152,6 +193,7 @@ def conclusion(run, proofs=None):
             unfinished.append(f"核对{label}，{reason}")
             continue
         covered.append(f"{label} {len(rows)} 组")
+        notes.extend(review_notes(run, spec, result, wrong))
         if not result.get("sql_checks", {}).get("business", {}).get("rule"):
             missing.append(label)
         aliases = {link["alias"]: link["standard"] for link in (result.get("aliases") or {}).get("links", [])}
@@ -207,11 +249,13 @@ def conclusion(run, proofs=None):
     if not actions and (deviations or stopped):
         actions.append("核对人工判定与复验记录。")
     if not actions:
-        actions.append("核对覆盖范围与依据，保存本次结果。")
+        actions.append("请先核实以上提示，再确认本次结论。" if notes else "核对覆盖范围与依据，保存本次结果。")
     uncovered = sorted(run["metrics"].keys() - definitions.keys())
     scope = "覆盖 " + ("、".join(covered) or "无可比分组") + "。"
     if uncovered:
         scope += "未选指标 " + "、".join(run.get("unselected", {}).get(k, k) for k in uncovered) + "。"
+    if run.get("baseline_info", {}).get("standard"):
+        scope += "按逐组边界判定，绝对与相对容差不扩大边界。仅按重要性阈值划分越界级别。"
     if run["mode"] != "excel":
         scope += "本次为非业务报表来源，未核验生产报表。"
     elif missing:
@@ -220,11 +264,13 @@ def conclusion(run, proofs=None):
     if run.get("isolation", {}).get("count"):
         scope += f"已隔离 {run['isolation']['count']} 行，仅覆盖保留行。"
     rate = f"{passed/groups:.1%}" if groups else "—"
-    return {"period": audit.period_text(run), "scope": scope, "policies": policies, "status": status,
+    snapshot = "订单状态为导入时点快照，跨期退款或状态回滚可能影响归月。"
+    return {"snapshot": snapshot, "refund_warning": (run.get("refund_timing") or {}).get("warning", ""),
+            "period": audit.period_text(run), "scope": scope, "policies": policies, "status": status,
             "groups": groups, "rate": rate, "passed": passed, "stopped": stopped, "important": totals["重要"],
             "awaiting": awaiting, "notices": totals["提示"], "deviations": deviations, "metrics": metrics, "missing_sql": missing,
             "summary": f"{status} · 覆盖 {groups} 组，通过 {passed} 组，通过率 {rate}。偏差 {deviations} 组，阻断 {stopped} 组，未完成 {len(blocked)} 项指标。",
             "blocked": blocked, "top": [v for _, v in sorted(top, key=lambda v: v[0])[:3]],
             "ranking": "优先列重要偏差，同一指标内按绝对差额排序。可复现仅表示数值吻合。",
-            "actions": actions[:3], "action": " ".join(actions[:3]),
-            "retest": "标记已修复后，在同一工作簿路径、报表模式、期间、指标口径和隔离条件下复跑。原分组须再次出现且状态为通过，以两次报告为证。"}
+            "review_notes": notes, "actions": actions[:3], "action": " ".join(actions[:3]),
+            "retest": "标记已修复后，按原工作簿路径、报表模式、期间、业务时点、字段映射、指标口径、判定边界、容差和隔离条件复跑。原分组须再次出现且状态为通过，以两次报告为证。"}

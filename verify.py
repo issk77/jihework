@@ -29,6 +29,16 @@ def fetch(base, path, data=None):
         return json.load(response) if path.startswith("/api/") else response.read().decode()
 
 
+def confirmed_export(base, run_id, selection=None):
+    kind = "markdown" if selection is None else "xlsx"
+    info = fetch(base, "/api/export/preview", {"run_id": run_id, "kind": kind, "selection": selection})
+    headers = {"Content-Type": "application/json", "X-Audit-Confirmed": info["stamp"]}
+    if selection is None:
+        return Request(base + f"/api/markdown/{run_id}", headers=headers)
+    return Request(base + "/api/export", headers=headers,
+                   data=audit.encode({"run_id": run_id, "selection": selection}).encode())
+
+
 def verify_custom_baseline(base, payload, builtin, history, before):
     with TemporaryDirectory(dir=history.parent) as folder:
         baseline_path = Path(folder) / "报告基线.xlsx"
@@ -384,8 +394,7 @@ def verify_drilldowns(base, payload, actual):
 
     group = actual["metrics"]["gmv"]["rows"][0]
     selection = [["gmv", group["bucket"]]]
-    request = Request(base + "/api/export", headers={"Content-Type": "application/json"},
-                      data=audit.encode({"run_id": actual["id"], "selection": selection}).encode())
+    request = confirmed_export(base, actual["id"], selection)
     with urlopen(request, timeout=10) as response, closing(load_workbook(BytesIO(response.read()))) as book:
         exported = list(book["偏差下钻"].iter_rows(min_row=8, values_only=True))
         assert len(exported) == 20 and all(r[1:3] == ("月度 GMV", group["bucket"]) for r in exported)
@@ -416,14 +425,21 @@ def verify_thresholds(path, history, original):
             revised = audit.run_audit(workbook, original["rules"], "excel")
     for key, result in revised["metrics"].items():
         for before, after in zip(original["metrics"][key]["rows"], result["rows"], strict=True):
-            assert {**before, "severity": after["severity"]} == after
+            if after["status"] == "通过" and before["status"] == "数值偏差":
+                assert after["severity"] == "正常" and "容差" in after["reason"]
+                assert all(after[k] == before[k] for k in ("bucket", "reported", "expected", "difference", "cells"))
+            else:
+                assert {**before, "severity": after["severity"]} == after
             if after["status"] == "重算缺行":
                 assert after["severity"] == "阻断"
             else:
                 assert before["severity"] == "重要"
     rows = revised["metrics"]
-    assert [r["severity"] for r in rows["gmv"]["rows"][:2]] == ["提示", "重要"]
-    assert [r["severity"] for r in rows["orders"]["rows"][:2]] == ["提示", "重要"]
+    for metric in rows.values():
+        for trial in metric.get("trials", []):
+            assert all(float(trial["residuals"][bucket]) == 0 for bucket in trial["matched"])
+    assert [r["severity"] for r in rows["gmv"]["rows"][:2]] == ["正常", "重要"]
+    assert [r["severity"] for r in rows["orders"]["rows"][:2]] == ["正常", "重要"]
     units = {r["difference"]: r["severity"] for r in rows["units"]["rows"]}
     assert units["9"] == "提示" and units["13"] == "重要" and units["-110"] == "重要"
 
@@ -470,8 +486,7 @@ def verify_verdicts(base, payload, actual, history):
         "orders": {**payload["rules"]["orders"], "deduplicate": False}}})
     assert "previous_judgment" not in other["metrics"]["orders"]["rows"][0]
     for target in (run_id, again["id"]):
-        request = Request(base + "/api/export", headers={"Content-Type": "application/json"},
-                          data=audit.encode({"run_id": target, "selection": [["orders", bucket]]}).encode())
+        request = confirmed_export(base, target, [["orders", bucket]])
         with urlopen(request, timeout=10) as response, closing(load_workbook(BytesIO(response.read()))) as book:
             sheet = book["筛查结果"]
             if target == run_id:
@@ -545,7 +560,7 @@ def verify_definition_checks(base, path, history):
     assert "local-only-query" not in audit.encode(agent_review.task(checked))
     evidence = {item["id"] for item in agent_review.task(checked)["evidence"]}
     assert {"gmv-document-include_shipping", "gmv-sql-business"} <= evidence
-    with urlopen(base + "/api/markdown/" + str(checked["id"]), timeout=10) as response:
+    with urlopen(confirmed_export(base, checked["id"]), timeout=10) as response:
         report = response.read().decode()
         assert "文档与代码核对" in report and "风险清单" in report and "校验 SQL" in report
         assert "local-only-query" not in report and "确认口径与文档不符" in report
@@ -561,7 +576,7 @@ def verify_definition_checks(base, path, history):
     [change] = next_run["drift"]
     assert change["baseline_id"] == checked["id"] and change["kind"] == "business_sql"
     assert (change["before"], change["after"]) == (audit.fingerprint(sql)[:12], audit.fingerprint(revised)[:12])
-    with urlopen(base + "/api/markdown/" + str(next_run["id"]), timeout=10) as response:
+    with urlopen(confirmed_export(base, next_run["id"]), timeout=10) as response:
         report = response.read().decode()
         assert "业务 SQL 已变更" in report and "local-only-query" not in report
     assert not fetch(base, "/api/run", {**payload, "report_sql": {"gmv": revised}})["drift"]
@@ -765,12 +780,11 @@ def verify_agent_decisions(base, actual, history):
         for decision, final in (("采纳", item["assessment"]), ("修改后采纳", "已比对状态集合"), ("驳回", "")):
             state = fetch(base, "/api/agent/decision", {**data, "decision": decision, "final_assessment": final})
             assert state["items"][0]["review"]["final_assessment"] == final
-            with urlopen(base + f"/api/markdown/{run_id}") as response:
+            with urlopen(confirmed_export(base, run_id)) as response:
                 report = response.read().decode()
                 assert (final in report and "人工复核后" in report) if final else item["assessment"] not in report
             bucket = actual["metrics"]["orders"]["rows"][0]["bucket"]
-            request = Request(base + "/api/export", headers={"Content-Type": "application/json"},
-                              data=audit.encode({"run_id": run_id, "selection": [["orders", bucket]]}).encode())
+            request = confirmed_export(base, run_id, [["orders", bucket]])
             with urlopen(request) as response, closing(load_workbook(BytesIO(response.read()))) as book:
                 assert book["筛查结果"]["N8"].value == (final or None)
                 if not final:
@@ -784,7 +798,7 @@ def verify_agent_decisions(base, actual, history):
 
 def verify(path, history):
     with ThreadingHTTPServer(("127.0.0.1", 0), Dashboard) as server:
-        server.run_store = server.history_path = history
+        server.history_path = history
         thread = Thread(target=server.serve_forever, daemon=True)
         thread.start()
         base = f"http://127.0.0.1:{server.server_port}"

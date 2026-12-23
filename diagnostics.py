@@ -15,7 +15,7 @@ def filename(book, sheet, report=False):
 
 
 def isolation_context(key, selected):
-    rows = {(i["role"], i["row"]) for i in selected}
+    rows = {(i["role"], (i["sheet"], i["row"])) for i in selected}
     prefix = f'{selected[0]["cell"]} 所在行' if len(rows) == 1 else "隔离行"
     blocked = next((i for i in selected if i["severity"] == "阻断" and key in i["metrics"]), None)
     return prefix, {role for role, _ in rows}, blocked
@@ -120,7 +120,8 @@ def source_index(book, key, rows, rule):
         for n, row in zip(book["row_numbers"][role], book["sources"][table]):
             entity = str(row[identity])
             if entity in wanted and len(found[entity]) < 12:
-                found[entity].append((role, mapping, n, dict(zip(columns, row))))
+                sheet, number = audit.layout.location(mapping["sheet"], n)
+                found[entity].append((role, {**mapping, "sheet": sheet}, number, dict(zip(columns, row))))
     if key == "units" and rule["category_source"] == "products":
         products = defaultdict(list)
         for entity, entries in found.items():
@@ -130,7 +131,9 @@ def source_index(book, key, rows, rule):
         for n, (pid, category) in zip(book["row_numbers"]["02"], book["sources"]["products"]):
             for entity, values in products.get(str(pid), []):
                 values["标准品类"] = category
-                found[entity].append(("02", book["layout"]["02"], n, {"品类": category}))
+                mapping = book["layout"]["02"]
+                sheet, number = audit.layout.location(mapping["sheet"], n)
+                found[entity].append(("02", {**mapping, "sheet": sheet}, number, {"品类": category}))
     return found
 
 
@@ -142,9 +145,8 @@ def deviation_locations(book, rules, results):
         index = source_index(book, key, rows, rule)
         for row in rows:
             bucket = row["bucket"]
-            sheet = book["reports"][spec["report"]]["name"]
             for location in row["cells"]:
-                cell = location.rsplit("!", 1)[1]
+                sheet, cell = location.rsplit("!", 1)
                 traces.append({"metric": key, "bucket": bucket, "kind": "报表偏差",
                                "file": filename(book, sheet, True), "sheet": sheet, "cell": cell,
                                "row": int(cell.lstrip("ABCDEFGHIJKLMNOPQRSTUVWXYZ")),

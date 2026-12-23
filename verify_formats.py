@@ -159,6 +159,72 @@ def large_case(folder):
     clean = audit.run_audit(book, {"gmv": RULE}, "excel", isolate=[issue["condition"]])
     assert clean["isolation"]["count"] == 1
     assert clean["metrics"]["gmv"]["rows"][0]["status"] == "通过"
+    del book, run, clean
+    verify_cancellation(path, issue)
+
+
+def verify_cancellation(path, issue):
+    from concurrent.futures import ThreadPoolExecutor
+    import json
+    from threading import Thread
+    from time import sleep
+    from urllib.error import HTTPError
+    from urllib.request import Request, urlopen
+    from uuid import uuid4
+    import server
+
+    with server.DashboardServer(("127.0.0.1", 0), server.Dashboard) as http, ThreadPoolExecutor(1) as pool:
+        http.history_path = path.with_suffix(".sqlite3")
+        thread = Thread(target=http.serve_forever, daemon=True)
+        thread.start()
+
+        def call(route, payload, token=None):
+            headers = {"Content-Type": "application/json"}
+            if token:
+                headers["X-Audit-Operation"] = token
+            req = Request(f"http://127.0.0.1:{http.server_port}/api/{route}", audit.encode(payload).encode(), headers)
+            with urlopen(req, timeout=180) as response:
+                return json.load(response)
+
+        def cancel(route, payload, prefix):
+            token = uuid4().hex
+            future = pool.submit(call, route, payload, token)
+            seen = set()
+            while not future.done():
+                state = call("progress", {"token": token})
+                if state.get("active"):
+                    stage = state["stage"]
+                    seen.add(stage.split(" · ")[0])
+                    if stage.startswith(prefix):
+                        reply = call("progress", {"token": token, "cancel": True})
+                        assert reply["cancelled"] and not reply["sealed"]
+                        break
+                sleep(0.1)
+            try:
+                future.result()
+            except HTTPError as error:
+                assert error.code == 400 and "已取消" in json.load(error)["error"]
+            else:
+                raise AssertionError((route, seen))
+            assert not call("progress", {"token": token})["active"]
+            assert not server.get_history(http.history_path)
+            print("19 万行进度与取消", route, sorted(seen))
+
+        try:
+            source = {"path": str(path)}
+            cancel("import", source, "解析字段")
+            data = call("import", source)
+            rules = {"gmv": RULE}
+            payload = {**source, "mode": "excel", "rules": rules, "confirmed_fields": rules, "months": data["months"],
+                       "version": data["version"], "mapping": data["layout"], "isolate": [issue["condition"]]}
+            cancel("run", payload, "重算")
+            assert http.workbook_cache.workbook["layout"] == data["layout"]
+            retry = call("run", payload)
+            assert retry["metrics"]["gmv"]["rows"][0]["status"] == "通过"
+            assert len(server.get_history(http.history_path)) == 1
+        finally:
+            http.shutdown()
+            thread.join()
 
 
 if __name__ == "__main__":

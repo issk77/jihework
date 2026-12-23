@@ -8,6 +8,7 @@ from threading import Lock
 from time import monotonic
 
 import agent_adapters
+import workbook_layout as layout
 from audit import encode, fingerprint
 from model_numbers import WorkbookNumbers
 from workbook_reader import excel_path, open_workbook, XML_FORMATS
@@ -159,6 +160,38 @@ def analyze(settings, question, parts):
                            "只返回符合约定的 JSON，不要出现输入中没有的数字。")
 
 
+def sensitive_content(sheets, parts, mapping):
+    mapped = {}
+    if isinstance(mapping, dict):
+        for item in mapping.values():
+            if isinstance(item, dict) and isinstance(item.get("shards", []), list):
+                for name in [item.get("sheet"), *item.get("shards", [])]:
+                    if isinstance(name, str):
+                        mapped[name] = item
+    flags = set()
+    for batch in parts:
+        for part in batch:
+            name = part["sheet"]
+            item = mapped.get(name, {})
+            for index, row in part["rows"]:
+                if index <= layout.PREVIEW_ROWS or index == item.get("header"):
+                    flags.update(layout.columns_for(row, ("order_id", "session_id", "客户", "备注 / 口径说明", "原值")))
+    for item in mapped.values():
+        if isinstance(item.get("fields"), dict):
+            flags.update(item["fields"])
+    detected = [title for key, title in (("order_id", "订单号"), ("session_id", "会话号"), ("客户", "客户编号"),
+                 ("备注 / 口径说明", "备注"), ("原值", "原值")) if key in flags]
+    active = [s for s in sheets if s["rows"]]
+    hidden = [s["name"] for s in active if s["visibility"] in ("隐藏", "深度隐藏")]
+    unknown = [s["name"] for s in active if s["visibility"] not in ("可见", "隐藏", "深度隐藏")]
+    unmapped = [s["name"] for s in active if s["name"] not in mapped]
+    return ["发送全部非空工作表的单元格、可读取公式和本次问题，包含未隔离的原始值及问题行。",
+            "隐藏表　" + ("、".join(hidden) or "未检出") + ("。可见性未知　" + "、".join(unknown) if unknown else ""),
+            "未映射表　" + (("、".join(unmapped) or "无") if mapped else "未提供映射，按全部表核对"),
+            "表头或映射识别到的敏感字段　" + ("、".join(detected) or "未检出"),
+            "此检查无法识别全部自由文本。请检查订单号、原始问题值、备注等内容，原表不会自动脱敏。"]
+
+
 def process(payload, *, send):
     endpoint, model = agent_adapters.cloud_target(payload.get("cloud"))
     question = payload.get("question")
@@ -176,7 +209,7 @@ def process(payload, *, send):
     path = excel_path(payload["path"]).resolve()
     sheets, parts = batches(path)
     # Bind consent to exactly the content that will be sent, including otherwise unmapped sheets.
-    signature = fingerprint([str(path), endpoint, model, question, sheets, parts])
+    signature = fingerprint([str(path), endpoint, model, question, sheets, parts, payload.get("mapping")])
     if send:
         if previous[1] != signature:
             raise ValueError("工作簿内容、问题或云端目标已变化，请重新预览。未发送任何数据。")
@@ -186,6 +219,7 @@ def process(payload, *, send):
         while _tickets and (len(_tickets) >= 32 or next(iter(_tickets.values()))[0] < monotonic()):
             _tickets.pop(next(iter(_tickets)))
         _tickets[token] = (monotonic() + 600, signature)
-    return {"ticket": token, "endpoint": endpoint, "model": model, "file": path.name, "sheets": sheets,
+    return {"sensitive": sensitive_content(sheets, parts, payload.get("mapping")),
+            "ticket": token, "endpoint": endpoint, "model": model, "file": path.name, "sheets": sheets,
             "bytes": sum(len(encode(part).encode("utf-8")) for part in parts), "batches": len(parts),
             "calls": len(parts) + int(len(parts) > 1), "max_calls": 2 * (len(parts) + int(len(parts) > 1))}

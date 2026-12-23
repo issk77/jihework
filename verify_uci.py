@@ -5,6 +5,10 @@ import unittest
 from hashlib import file_digest
 from unittest.mock import patch
 
+import csv
+from tempfile import TemporaryDirectory
+from openpyxl import load_workbook
+import contributions
 import audit
 from workbook_reader import open_workbook
 
@@ -66,13 +70,42 @@ class RetailTest(unittest.TestCase):
                     for field in ("expected", "reported", "difference"))
         print("重算、报表、差额（全部状态候选逐组可复现）", changes)
         self.assertEqual(changes, CASES)
+        for (key, bucket), (_, _, delta) in CASES.items():
+            row = next(r for r in run["metrics"][key]["rows"] if r["bucket"] == bucket)
+            dimensions = row["distribution"]["dimensions"]
+            self.assertEqual(dimensions["订单状态"]["largest"], {"label": "已取消", "delta": float(delta)})
+            self.assertIn("品类", dimensions)
+            for group in dimensions.values():
+                self.assertLessEqual(len(group["values"]), 21)
+                self.assertAlmostEqual(sum(v["value"] for v in group["values"]), row["expected"], places=2)
+                self.assertAlmostEqual(sum(v["candidate"] for v in group["values"]), row["reported"], places=2)
+        with TemporaryDirectory(dir=Path.cwd()) as folder:
+            output = contributions.export(Path(folder), book, {**run, "id": 1}, "orders", "2011-11")
+            self.assertEqual(output["reasons"], {"订单状态不符": 441})
+            excel = load_workbook(output["path"], read_only=True)
+            try:
+                accepted = list(excel["纳入行"].values)[1:]
+                excluded = list(excel["排除行"].values)[1:]
+                self.assertEqual(len(accepted), 3021)
+                self.assertEqual(sum(r[4] for r in accepted), 3021)
+                self.assertEqual(sum(r[5] for r in excluded), 441)
+                self.assertTrue(all(r[0] == SAMPLE.name and r[1] == "03_订单主表" and r[2] > 1 for r in accepted))
+            finally:
+                excel.close()
         paid = {row[0] for row in book["sources"]["orders"] if row[3] == "已支付"}
         negative = free = post = 0
-        with open_workbook(SAMPLE) as raw:
+        split = TemporaryDirectory(dir=Path.cwd())
+        self.addCleanup(split.cleanup)
+        parts = [Path(split.name) / f"明细{i}.tsv" for i in (1, 2)]
+        with open_workbook(SAMPLE) as raw, parts[0].open("w", newline="", encoding="utf8") as a, parts[1].open("w", newline="", encoding="utf8") as b:
+            writers = [csv.writer(stream, delimiter="\t") for stream in (a, b)]
             rows = raw[book["layout"]["04"]["sheet"]].iter_rows(values_only=True)
             headers = list(next(rows))
             order, product, qty, price = map(headers.index, ["order_id", "product_id", "数量", "单价"])
-            for row in rows:
+            for writer in writers:
+                writer.writerow(headers)
+            for n, row in enumerate(rows):
+                writers[int(n >= 100000)].writerow(row)
                 if str(row[order]) in paid:
                     negative += row[qty] < 0
                     free += row[price] in (None, 0)
@@ -97,6 +130,18 @@ class RetailTest(unittest.TestCase):
             after = sum(r["expected"] for r in result["rows"])
             self.assertAlmostEqual(original - after, sum(r[pos] for r in excluded), places=2)
             self.assertTrue(any("全部状态" in t["title"] and "skipped" not in t for t in result["trials"]))
+        mapping = {k: {**item, "sheet": SAMPLE.name + " / " + item["sheet"]} for k, item in book["layout"].items()}
+        mapping["04"].update(sheet=parts[0].name, shards=[parts[1].name])
+        del book
+        combined = audit.load_input("\n".join(str(p) for p in (SAMPLE, *parts)), mapping)
+        self.assertEqual(combined["row_numbers"]["04"][100000], (parts[1].name, 2))
+        other = audit.run_audit(combined, rules, "excel")
+        for key in rules:
+            # Multi-file display labels include the workbook name. Verify the coordinates too.
+            expected = [{**r, "cells": [SAMPLE.name + " / " + c for c in r["cells"]]}
+                        for r in run["metrics"][key]["rows"]]
+            self.assertEqual(other["metrics"][key]["rows"], expected)
+        self.assertEqual(combined["quality"]["paid"], overview["paid"])
 
 
 if __name__ == "__main__":

@@ -10,6 +10,7 @@ from urllib.parse import unquote
 from uuid import uuid4
 
 import audit
+import operations
 from history_store import connect
 from workbook_reader import BINARY_FORMATS, TEXT_FORMATS, XML_FORMATS, open_sources, source_paths, reader_name
 
@@ -21,7 +22,7 @@ def upload(server, headers, stream):
             or Path(name).suffix.lower() not in (BINARY_FORMATS | TEXT_FORMATS | XML_FORMATS)):
         raise ValueError("请选择受支持的 Excel、CSV 或 TSV 文件。")
     if not 0 < length <= 128 * 1024**2:
-        raise ValueError("文件为空或超过 128 MB，请改用本机路径。")
+        raise ValueError("文件为空或超过 128 MB，请检查文件，超大文件请粘贴本机完整路径或拆分后再选。")
     root = Path(server.history_path).resolve().parent
     root.mkdir(exist_ok=True, parents=True)
     if not hasattr(server, "upload_dir"):
@@ -29,19 +30,27 @@ def upload(server, headers, stream):
     folder = Path(server.upload_dir.name) / uuid4().hex
     folder.mkdir()
     path = folder / name
-    with path.open("xb") as target:
-        while length:
-            chunk = stream.read(min(length, 1024**2))
-            if not chunk:
-                raise ValueError("文件传输中断，请重新选择。")
-            target.write(chunk)
-            length -= len(chunk)
+    try:
+        with path.open("xb") as target:
+            while length:
+                operations.stage(f"接收文件 · {name} · 剩余 {length:,} 字节")
+                chunk = stream.read(min(length, 1024**2))
+                if not chunk:
+                    raise ValueError("文件传输中断，请重新选择。")
+                target.write(chunk)
+                length -= len(chunk)
+        operations.stage("文件传输完成", seal=True)
+    except (OSError, ValueError):
+        path.unlink(missing_ok=True)
+        folder.rmdir()
+        raise
     return {"path": str(path)}
 
 
 def digest(paths, hash_file=file_digest):
     values = []
     for path in paths:
+        operations.check()
         try:
             with path.open("rb") as f:
                 values.append(hash_file(f, "sha256").digest())
@@ -66,6 +75,7 @@ def preview(raw):
                   for s in book]
     if before != digest(paths):
         raise ValueError("预览期间文件已变化，请重新选择。")
+    operations.stage("完成预览", seal=True)
     return {"sheets": sheets, "digest": before.hex()}
 
 
@@ -75,6 +85,10 @@ def pattern(name):
 
 def plan_key(paths):
     return "mapping:" + audit.fingerprint(sorted(pattern(p.name) for p in paths))
+
+
+def pattern_key(paths):
+    return "mapping-group:" + audit.fingerprint(sorted({pattern(p.name) for p in paths}))
 
 
 def headers(book, item):
@@ -92,11 +106,19 @@ def save_plan(history, book):
     if not book["layout"]:
         raise ValueError("请先映射至少一个角色。")
     with closing(connect(history)) as db, db:
-        db.execute("INSERT OR REPLACE INTO dashboard_settings(name,value) VALUES (?,?)",
-                   (plan_key(source_paths(book["path"])), audit.encode(mapping)))
+        paths = source_paths(book["path"])
+        db.executemany("INSERT OR REPLACE INTO dashboard_settings(name,value) VALUES (?,?)",
+                       [(key, audit.encode(mapping)) for key in (plan_key(paths), pattern_key(paths))])
 
 
-def match_plan(history, raw):
+def source_key(value):
+    file, sep, title = value.partition(" / ")
+    if sep:
+        return pattern(file), title.casefold()
+    return (pattern(file), "") if Path(file).suffix.lower() in TEXT_FORMATS else ("", value.casefold())
+
+
+def match_plan(history, raw, differences=None):
     # Preflight may run before the history database exists. Never create or migrate it here.
     if not Path(history).is_file():
         return None, [], None
@@ -104,7 +126,9 @@ def match_plan(history, raw):
     with closing(sqlite3.connect(Path(history).resolve().as_uri() + "?mode=ro", uri=True)) as db:
         if not db.execute("SELECT 1 FROM sqlite_master WHERE name='dashboard_settings'").fetchone():
             return None, [], None
-        row = db.execute("SELECT value FROM dashboard_settings WHERE name=?", (plan_key(paths),)).fetchone()
+        row = db.execute("SELECT value FROM dashboard_settings WHERE name=?", (pattern_key(paths),)).fetchone()
+        if not row:
+            row = db.execute("SELECT value FROM dashboard_settings WHERE name=?", (plan_key(paths),)).fetchone()
     if row is None:
         return None, [], None
     saved = json.loads(row[0])
@@ -116,11 +140,29 @@ def match_plan(history, raw):
     for role, item in saved.items():
         if not item:
             continue
-        name = item["sheet"]
-        matches = [name] if name in names else [s for s in names if pattern(s) == pattern(name)]
-        if len(matches) == 1:
+        originals = [item["sheet"], *item.pop("shards", [])]
+        matches = []
+        for name in originals:
+            candidates = [s for s in names if source_key(s) == source_key(name)]
+            if not candidates and " / " not in name:
+                candidates = [s for s in names if s.endswith(" / " + name)]
+            if not candidates and " / " in name and len(paths) == 1:
+                candidates = [s for s in names if s == name.partition(" / ")[2]]
+            if not candidates:
+                matches = []
+                break
+            matches.extend(s for s in candidates if s not in matches)
+        signature = item.pop("signature")
+        headings = [headers(book, {**item, "sheet": s}) for s in matches]
+        if differences is not None and headings:
+            for name, head in zip(matches[1:], headings[1:]):
+                if head != headings[0]:
+                    differences.append(f"「{matches[0]}」与「{name}」" + audit.layout.header_difference(headings[0], head))
+                    break
+        if matches and all(signature == audit.fingerprint(head) for head in headings):
             item["sheet"] = matches[0]
-            if item.pop("signature") == audit.fingerprint(headers(book, item)):
-                continue
+            if len(matches) > 1:
+                item["shards"] = matches[1:]
+            continue
         changed.append(audit.layout.LABELS[role])
     return (None if changed else saved), changed, before

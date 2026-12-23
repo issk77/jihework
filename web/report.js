@@ -1,5 +1,13 @@
 "use strict";
 
+async function confirmReport(run_id, kind, selection) {
+  const info = await api("/api/export/preview", {run_id, kind, selection});
+  const name = {xlsx:"筛选 Excel",markdown:"Markdown",html:"HTML"}[kind];
+  if (report?.id !== run_id || !window.confirm("导出 " + name + " · 报告 #" + run_id + "\n\n" +
+      info.lines.map(plain).join("\n") + "\n\n确认生成文件？")) return null;
+  return info;
+}
+
 function auditRows(result) {
   const evidence = new Map();
   for (const proof of result.proofs) for (const bucket of proof.buckets) {
@@ -28,20 +36,69 @@ function retestLinks(row, interactive) {
   const t = row.retest;
   const links = [t.original,t.run_id].filter(Boolean).map(id => interactive
     ? `<a href="/#run-${Number(id)}" target="_blank" rel="noopener">#${Number(id)}</a>` : "#" + Number(id));
-  return `<small>${esc(t.status)} · ${links.join(" → ")}</small>`;
+  return `<small>${esc(t.status)}${t.reason ? " · " + esc(plain(t.reason)) : ""} · ${links.join(" → ")}</small>`;
+}
+
+function dimensionLabel(metric, name) {
+  const rule = report.rules[metric];
+  const field = name === "日期" ? rule.time_field || "会话时间" : name;
+  const data = matchesReport(imported, report) ? imported : null;
+  const roles = name === "品类" ? (rule.category_source === "products" ? ["02"] :
+    rule.category_source === "items" ? ["04"] : ["03","04","02"]) :
+    metric === "conversion" ? ["06"] : metric === "units" ? ["04","03"] : ["03"];
+  let column = field;
+  for (const role of roles) {
+    const mapping = data?.layout[role];
+    const index = mapping?.fields[field];
+    if (!index) continue;
+    const sheet = data.catalog.find(s=>s.name === mapping.sheet);
+    column = sheet?.headers[mapping.header-1]?.[index-1] || field;
+    break;
+  }
+  // A category column may carry an explicitly documented business dimension.
+  if (name === "品类" && column === "品类") {
+    const note = report.metrics.units?.evidence?.["品类"] || data?.evidence?.units?.["品类"];
+    const alias = note?.text.match(/品类列实际为([^，。；、\s]+)/u)?.[1];
+    if (alias) return name + "（来源列：" + alias + "） · 原表头「" + column + "」，见计算规则文档";
+  }
+  return name + "（来源列：" + column + "）";
+}
+
+function distribution(row) {
+  if (row.distribution_error) return '<p class="issue">' + esc(plain(row.distribution_error)) + '</p>';
+  const data = row.distribution;
+  if (!data) return "";
+  const trial = data.trial;
+  const order = ["订单状态","会话结果","品类","日期","渠道","门店","国家"];
+  const tables = order.filter(name => data.dimensions[name]).map((name, index) => {
+    const group = data.dimensions[name];
+    const peak = group.largest;
+    const summary = peak ? " · 差额绝对值最大　" + esc(peak.label) + " " + measure(row.metric,peak.delta,true) : "";
+    const label = dimensionLabel(row.metric,name);
+    const headers = [name, "重算贡献", "占比", "行数", ...(trial ? ["候选贡献", "候选行数", "候选减重算"] : [])];
+    const entries = group.values.map(v => {
+      const share = v.share == null ? "—" : (100*v.share).toFixed(2) + "%";
+      return "<tr><td>" + esc(v.label) + "</td><td>" + measure(row.metric,v.value) + "</td><td>" + share +
+        "</td><td>" + v.count + "</td>" + (trial ? "<td>" + measure(row.metric,v.candidate) + "</td><td>" +
+        v.candidate_count + "</td><td>" + measure(row.metric,v.delta,true) + "</td>" : "") + "</tr>";
+    });
+    return "<details" + (index ? "" : " open") + "><summary>" + esc(label) + summary + "</summary>" + table(headers,entries) + "</details>";
+  });
+  return "<h4>维度分解 · 查看各项贡献，不能单凭分布认定原因</h4><p>各维度独立核对，按重算贡献绝对值列前 20 项。合计为零时不计算占比。" +
+    (trial ? " 命中候选　" + esc(trial) : "") + "</p>" + tables.join("");
 }
 
 function groupProof(row) {
   const trials = report.metrics[row.metric].trials || [];
   const items = row.proofs.map(p => {
     const trial = trials.find(t => t.title === p.title);
-    const impact = trial?.regressions ? `<p>原通过组转差 ${trial.regressions.length} 组 · 剩余差额 ${measure(row.metric,trial.residuals?.[row.bucket],true)}</p>` : "";
-    return `<article><strong>${esc(p.state)} · ${esc(p.title)}</strong><p>${esc(p.note)}</p>${impact}${detail("查看 SQL",p.sql)}</article>`;
+    const impact = trial?.regressions ? `<p>原本对得上、试算后对不上 ${trial.regressions.length} 组 · 剩余差额 ${measure(row.metric,trial.residuals?.[row.bucket],true)}</p>` : "";
+    return `<article><strong>${esc(p.state)} · ${esc(plain(p.title))}</strong><p>${esc(plain(p.note))}</p>${impact}${detail("查看 SQL",p.sql)}</article>`;
   });
   return `<div class="group-proof"><p>报表位置　${esc(row.cells.join("、") || "无对应单元格")}</p>
-    ${row.reason ? "<p>" + esc(row.reason) + "</p>" : ""}
-    ${items.join("")}<p>${esc(definitions[row.metric].next_check)}</p>
-    ${row.drilldown ? "<h4>" + esc(row.drilldown.measure) + "</h4>" + drilldownContents(row) : ""}</div>`;
+    ${row.reason ? "<p>" + esc(plain(row.reason)) + "</p>" : ""}
+    ${distribution(row)}${items.join("")}<p>${esc(definitions[row.metric].next_check)}</p>
+    ${row.drilldown ? "<h4>" + esc(plain(row.drilldown.measure)) + "</h4>" + drilldownContents(row) : ""}</div>`;
 }
 
 function drilldownContents(row) {
@@ -69,39 +126,42 @@ function judgmentCell(row, index, editable) {
 
 function detailTable(rows, interactive = true, offset = 0) {
   if (!rows.length) return "<p>没有符合筛选条件的记录。</p>";
-  return table(["指标","分组","报表值","重算值","差额","校验状态","级别","证据","人工判定 / 复验"], rows.map((row,i) => {
+  const bounded = rows.some(r => "bounds" in r);
+  return table(["指标","分组",bounded ? standardLabel(definitions[rows[0].metric].standard?.type) : "报表上的值","按规则算出的值",bounded ? "边界距离" : "差额","校验状态","级别","证据","人工判定 / 复验"], rows.map((row,i) => {
     const index = i + offset;
     const proof = row.proofs[0]?.state || (row.status === "通过" ? "—" : "待定位");
     const evidence = interactive && !row.missing
       ? `<button class="proof-button" data-proof="${index}" aria-expanded="false">${esc(proof === "—" ? "查看" : proof)}</button>`
       : esc(proof) + (row.cells.length ? "<small>" + esc(row.cells.join("、")) + "</small>" : "");
+    const download = interactive && !row.missing
+      ? '<button type="button" class="link-button group-export" data-group-export="' + index + '">导出本组全部行</button>' : "";
     return `<tr><td>${esc(labels[row.metric])}</td><td>${esc(row.bucket)}</td>
-      ${[row.reported,row.expected,row.difference].map((v,n)=>'<td class="number">'+measure(row.metric,v,n===2)+'</td>').join("")}
-      <td>${badge(row.status)}</td><td>${badge(row.severity)}</td><td>${evidence}</td>
+      ${[row.reported,row.expected,row.difference].map((v,n)=>'<td class="number">'+(n===0 && row.bounds ? esc(row.bounds.label) : measure(row.metric,v,n===2))+'</td>').join("")}
+      <td>${badge(row.status)}<small>${esc(plain(row.outcome || (row.status === "通过" && row.reason) || ""))}</small></td><td>${badge(row.severity)}</td><td>${evidence}${download}</td>
       ${row.missing ? "<td>核对配置</td>" : judgmentCell(row,index,interactive)}</tr>
-      ${row.unit_warning || row.missing ? '<tr><td colspan="9" class="issue">'+esc(row.unit_warning || row.reason)+'</td></tr>' : ""}`;
+      ${row.unit_warning || row.missing ? '<tr><td colspan="9" class="issue">'+esc(plain(row.unit_warning || row.reason))+'</td></tr>' : ""}`;
   }));
 }
 
 function renderMetricEvidence(metric, result) {
   const spec = definitions[metric];
   const version = spec.legacy ? "旧版记录未保存完整指标配置，名称和格式按可用信息还原。" :
-    spec.version ? "口径版本 " + spec.version.slice(0,12) + " · 绝对容差 " + spec.tolerance.absolute +
-      " · 相对容差 " + spec.tolerance.relative + " · 重要性阈值 " + spec.materiality : "";
+    spec.version ? "计算规则版本 " + spec.version.slice(0,12) + " · 绝对允许误差 " + spec.tolerance.absolute +
+      " · 相对允许误差 " + spec.tolerance.relative + " · 多大差额算重要 " + spec.materiality : "";
   const business = result.sql_checks?.business;
   const check = result.cloud_baseline;
   const findings = check?.findings?.length ?
-    '<p class="issue">口径可复现性发现 · 模型按你的口径描述独立实现，算出不同结果，说明该口径描述可能存在歧义。请结合模型 SQL 核对。</p>' +
-    "<p>以下数值来自首次检查，当时隔离了 " + check.isolation.count + " 行。</p>" +
-    table(["分组", "模型值", "本地重算值", "差额（模型 − 本地）"], check.findings.map(row =>
+    '<p class="issue">模型 SQL 与本地重算不一致。请核对已确认规则和模型 SQL，差异也可能来自模型实现。</p>' +
+    "<p>以下数值来自首次检查，当时排除了 " + check.isolation.count + " 行。</p>" +
+    table(["分组", "模型值", "本地按规则算出的值", "差额（模型 − 本地）"], check.findings.map(row =>
       cells([row.bucket, row.reported, row.expected, row.difference]))) +
     "<p>模型 SQL 指纹 <code>" + esc(check.sql_hash) + "</code></p>" : "";
   return '<article class="evidence-item"><h4>' + esc(labels[metric]) + "</h4>" +
     (business?.fingerprint ? "<p>业务 SQL 指纹 " + esc(business.fingerprint) + " · 原文仅存本机</p>" : "") +
     (version ? "<small>" + esc(version) + "</small>" : "") +
-    (result.blocked ? '<p class="issue">' + esc(result.blocked) + "</p>" : "") +
+    (result.blocked ? '<p class="issue">' + esc(plain(result.blocked)) + "</p>" : "") +
     documentProof(result.evidence) + detail("校验 SQL", result.sql) +
-    findings + detail("口径可复现性检查 · 模型 SQL 全文", check?.sql) + "</article>";
+    findings + detail("计算规则可复现性检查 · 模型 SQL 全文", check?.sql) + "</article>";
 }
 
 function bindFilters(rows) {
@@ -119,7 +179,28 @@ function bindFilters(rows) {
   function reset() { page = 0; refresh(); }
   let exporting = false;
   const exportButton = $("#export-excel");
-  $("#audit-rows").addEventListener("click", (event) => {
+  const issueCount = report.issues_total ?? report.issues?.length ?? 0;
+  const issuesOnly = !report.conclusion.groups && issueCount > 0;
+  if (issuesOnly) exportButton.textContent = "导出全部行级问题（" + issueCount + " 项）";
+  $("#audit-rows").addEventListener("click", async (event) => {
+    const download = event.target.closest("[data-group-export]");
+    if (download) {
+      const row = visible[Number(download.dataset.groupExport)], status = $("#export-status");
+      if (!window.confirm(labels[row.metric] + " · " + row.bucket +
+          " 将导出纳入行与排除行，包含订单号等业务字段。确认在本机 reports 目录生成 Excel？")) return;
+      download.disabled = true;
+      status.textContent = "正在核对并生成全量行明细…";
+      try {
+        const out = await api("/api/group-export", {run_id:report.id, metric:row.metric, bucket:row.bucket, confirm:true});
+        status.textContent = "本组纳入 " + out.included + " 行，排除 " + out.excluded + " 行。" + (out.note || "") + "已保存至 " + out.path;
+      } catch (error) {
+        status.textContent = error.message;
+      } finally {
+        download.disabled = false;
+        status.scrollIntoView({block:"nearest"});
+      }
+      return;
+    }
     const proof = event.target.closest("[data-proof]");
     if (proof) {
       const parent = proof.closest("tr");
@@ -155,7 +236,7 @@ function bindFilters(rows) {
       try {
         await api("/api/verdict", {run_id: run.id, metric: row.metric, bucket: row.bucket,
           verdict: $("#verdict-choice").value, note: $("#verdict-note").value});
-        const currentRun = await api("/api/history/" + run.id);
+        const currentRun = await loadReport(run.id);
         const updated = currentRun.metrics[row.metric].rows.find(item=>item.bucket===row.bucket);
         run.metrics = currentRun.metrics;
         run.conclusion = currentRun.conclusion;
@@ -202,7 +283,7 @@ function bindFilters(rows) {
     $("#filter-count").textContent = "显示 " + count + " / " + report.conclusion.groups + " 组" +
       (visible.length > count ? "，另有 " + (visible.length-count) + " 项未完成" : "");
     draw();
-    exportButton.disabled = exporting || !count;
+    exportButton.disabled = exporting || (!count && !issuesOnly);
   }
   function resetFilters(key = "") {
     metric.value = key;
@@ -216,6 +297,21 @@ function bindFilters(rows) {
     reset();
   };
   search.oninput = reset;
+  $("#results").onclick = event => {
+    const button = event.target.closest("[data-cause]");
+    if (!button) return;
+    resetFilters(button.dataset.cause);
+    search.value = button.dataset.bucket;
+    reset();
+    const index = visible.findIndex(r=>r.bucket === button.dataset.bucket);
+    page = Math.floor(index / PAGE);
+    draw();
+    $("#group-list").open = true;
+    const proof = body.querySelector('[data-proof="' + index + '"]');
+    proof.click();
+    proof.focus({preventScroll:true});
+    proof.closest("tr").scrollIntoView({block:"start"});
+  };
   $("#clear-filters").onclick = () => resetFilters();
   for (const button of document.querySelectorAll("[data-focus]")) button.onclick = () => {
     resetFilters(button.dataset.focus);
@@ -231,16 +327,18 @@ function bindFilters(rows) {
     exportButton.disabled = true;
     message.textContent = "";
     try {
-      const response = await fetch("/api/export", {method: "POST", headers: {"Content-Type": "application/json"},
+      const consent = await confirmReport(id, "xlsx", selection);
+      if (!consent) return;
+      const response = await fetch("/api/export", {method: "POST", headers: {"Content-Type": "application/json","X-Audit-Confirmed":consent.stamp},
         body: JSON.stringify({run_id: id, selection})});
       if (!response.ok) throw new Error((await response.json()).error);
       downloadBlob(await response.blob(), "稽核筛查结果-" + id + ".xlsx");
-      message.textContent = "已导出 " + selection.length + " 组";
+      message.textContent = issuesOnly ? "已导出 " + issueCount + " 项行级问题" : "已导出 " + selection.length + " 组";
     } catch (error) {
       message.textContent = error.message;
     } finally {
       exporting = false;
-      exportButton.disabled = !visible.some(row=>!row.missing);
+      exportButton.disabled = !issuesOnly && !visible.some(row=>!row.missing);
     }
   });
   refresh();
@@ -248,29 +346,72 @@ function bindFilters(rows) {
   body.restoreRows = draw;
 }
 
-function conclusionCard(result, rows) {
+function causeCard(result, row, interactive) {
+  const {metric, bucket, distribution, difference} = row;
+  const hits = (result.metrics[metric].trials || []).filter(t =>
+    !t.skipped && t.state === "可复现" && t.matched.includes(bucket));
+  const trial = hits.find(t => t.title === distribution?.trial) || hits[0];
+  const state = distribution?.dimensions["订单状态"]?.largest;
+  const added = trial && trial.title === distribution?.trial && state && +state.delta === +difference &&
+    distribution.dimensions["订单状态"].values.find(v => v.label === state.label && !v.count && v.candidate_count);
+  let cause = "原因还没定位到，先看维度分解";
+  let next = "核对明细行和报表的取数规则";
+  if (added && trial.title.includes("状态")) {
+    const amount = metric === "orders" ? measure(metric, added.candidate) : metric === "gmv" ? "金额" : "数量";
+    cause = "报表可能把「" + esc(state.label) + "」的" + amount + "也算进去了";
+    next = "核对报表是否排除了「" + esc(state.label) + "」";
+  } else if (trial) {
+    cause = "可能与「" + esc(plain(trial.title)) + "」有关，试算能对上";
+    next = "核对报表是否使用了这条规则";
+  }
+  const evidence = (row.bounds ? esc(row.bounds.label) : "报表 " + measure(metric,row.reported)) +
+    " · 按规则 " + measure(metric,row.expected);
+  return `<article class="cause">
+    <h3>${esc(labels[metric])} · ${esc(bucket)}</h3>
+    <strong>${measure(metric,difference,true)}</strong>
+    <p>${cause}。</p><small>${evidence}</small>
+    ${trial?.regressions?.length ? "<small>若全用此规则，另有 " + trial.regressions.length + " 组会对不上</small>" : ""}
+    <p>建议${next}。</p>
+    ${interactive ? '<button type="button" class="link-button" data-cause="' + esc(metric) + '" data-bucket="' + esc(bucket) + '">查看这组证据 →</button>' : ""}
+  </article>`;
+}
+
+function conclusionCard(result, rows, interactive = true) {
   const c = result.conclusion;
-  const tone = c.status === "数值通过" ? "ok" : c.status === "存在偏差" ? "warn" : "block";
-  const pending = rows.filter(r=>r.severity === "重要" && !r.judgment).length;
+  const tone = c.status === "数值通过" ? (c.review_notes?.length ? "warn" : "ok") : c.status === "存在偏差" ? "warn" : "block";
+  const pending = rows.filter(r=>!r.missing && r.status !== "通过" && !r.judgment).length;
+  const causes = rows.filter(r=>r.status === "数值偏差" && r.difference != null)
+    .sort((a,b)=>Math.abs(b.difference) - Math.abs(a.difference)).slice(0,3);
+  const headline = !c.groups ? "没有可核对的分组" :
+    c.passed === c.groups && !c.blocked.length ? c.groups + " 组全部对得上" :
+    c.passed + "/" + c.groups + " 对得上" + (c.deviations ? "，" + c.deviations + " 组对不上" : "") +
+    (c.stopped ? "，" + c.stopped + " 组算不了" : "");
   const limits = [];
   const conflicts = Object.values(result.metrics).filter(m=>m.document_issues?.some(issue=>issue.state !== "未识别") ||
     Object.values(m.sql_checks || {}).some(sql=>sql.error || sql.rule?.different || sql.report?.different));
-  if (conflicts.length) limits.push(conflicts.length + " 项指标需核对口径或 SQL");
+  if (conflicts.length) limits.push(conflicts.length + " 项指标需核对计算规则或 SQL");
   if (result.mode !== "excel") limits.push("非业务报表来源，未核验生产报表");
   if (c.blocked.length) limits.push(c.blocked.length + " 项指标未完成");
-  if (result.isolation?.count) limits.push("隔离 " + result.isolation.count + " 行，仅覆盖保留行");
-  if (result.gaps?.length) limits.push(result.gaps.length + " 项口径无文档依据");
+  if (result.isolation?.count) limits.push("排除 " + result.isolation.count + " 行，仅覆盖保留行");
+  if (result.gaps?.length) limits.push(result.gaps.length + " 项计算规则无文档依据");
   if (result.mode === "excel" && c.missing_sql.length) limits.push(c.missing_sql.length + " 项指标未核验业务 SQL");
   if (c.awaiting) limits.push(c.awaiting + " 组待复验");
   if (result.unverifiable?.length) limits.push(result.unverifiable.length + " 项无法复验");
   if (result.period?.excluded?.length || result.period?.excluded_report?.length) limits.push("部分月份已排除");
   if (c.policies.length) limits.push("应用了明细排除规则");
-  const stats = [["通过 / 总组数",c.passed+" / "+c.groups],["通过率",c.groups ? c.rate : "—"],["阻断",c.stopped],["重要偏差",c.important],["提示偏差",c.notices],["重要偏差待标注",pending]];
+  const stats = [["对不上",c.deviations],["算不了",c.stopped],["待标注",pending]];
   return `<section class="report-section verdict ${tone}" id="audit-conclusion">
-    <div class="decision"><h2>${result.mode === "excel" ? "" : "非生产核验 · "}${esc(c.status)}</h2>
-    <div class="totals">${stats.map(([name,value])=>`<div><small>${name}</small><b>${value}</b></div>`).join("")}</div></div>
-    <ol>${c.actions.map(a=>"<li>"+esc(a)+"</li>").join("")}</ol>
-    ${limits.length ? '<p class="limits">'+esc(limits.join("　·　"))+'</p>' : ""}</section>`;
+    <div class="decision"><h2>${result.mode === "excel" ? "" : "非生产核验 · "}${headline}</h2>
+      <div class="totals">${stats.map(([name,value])=>`<div><small>${name}</small><b>${value} 组</b></div>`).join("")}</div></div>
+    ${result.demo ? '<p class="issue">示例数据 · 两笔已支付，一笔已取消。月报记了 3 单，按已支付重算 2 单，差额 +1 单。</p>' : ''}
+    ${c.blocked.length ? '<p class="issue">另有 ' + c.blocked.length + ' 项指标算不了，未计入组数。' + esc(plain(c.blocked[0])) + '</p>' : ""}
+    ${causes.length ? '<div class="causes">' + causes.map(r=>causeCard(result,r,interactive)).join("") + '</div>' : ""}
+    <details><summary>查看核对建议与限制 · 对得上占 ${esc(c.rate)} · 重要差异 ${c.important} 组 · 提示 ${c.notices} 组</summary>
+    <p class="limits">${esc(c.snapshot)}</p>
+    ${c.refund_warning ? '<p class="issue">'+esc(c.refund_warning)+'</p>' : ""}
+    ${(c.review_notes || []).map(note=>'<p class="issue">需核对 · '+esc(plain(note))+'</p>').join("")}
+    <ol>${c.actions.map(a=>"<li>"+esc(plain(a))+"</li>").join("")}</ol>
+    ${limits.length ? '<p class="limits">'+esc(limits.join("　·　"))+'</p>' : ""}</details></section>`;
 }
 
 function metricSummary(result, interactive) {
@@ -284,9 +425,9 @@ function metricSummary(result, interactive) {
       <td>${m.reason ? badge("未完成") : m.blocked}</td><td>${esc(m.peak || "—")}</td>
       <td class="number">${esc(m.delta)}</td>${hasSQL ? "<td>"+esc(sql)+"</td>" : ""}</tr>`;
   });
-  return `<section class="report-section metric-summary"><div class="section-title"><h3>指标结果</h3><small>差额 = 报表值 − 重算值</small></div>
-    ${table(["指标","通过","偏差","阻断","最大偏差组","该组差额",...(hasSQL ? ["业务 SQL"] : [])],items)}
-    ${result.conclusion.blocked.map(reason=>'<p class="issue">'+esc(reason)+'</p>').join("")}</section>`;
+  return `<details class="report-extra metric-summary"><summary>指标结果</summary><small>${result.baseline_info?.standard ? "差额 = 距最近边界的距离" : "差额 = 报表上的值 − 按规则算出的值"}</small>
+    ${table(["指标","对得上","对不上","算不了","最大偏差组","该组差额",...(hasSQL ? ["业务 SQL"] : [])],items)}
+    ${result.conclusion.blocked.map(reason=>'<p class="issue">'+esc(plain(reason))+'</p>').join("")}</details>`;
 }
 
 function filterBar(rows) {
@@ -296,8 +437,8 @@ function filterBar(rows) {
     <label>指标<select id="filter-metric">${option("","全部指标")}${Object.entries(labels).map(([k,v])=>option(k,v)).join("")}</select></label>
     <label>范围<select id="filter-status">${option("","全部分组")}${option("issues","全部异常",issues)}
       ${option("pending","待处理")}${option("closed","已复验或误报")}${option("retest","复验记录")}
-      ${statuses.map(v=>option(v,v)).join("")}</select></label>
-    <label>级别<select id="filter-severity">${option("","全部级别")}${["阻断","重要","提示","正常"].map(v=>option(v,v)).join("")}</select></label>
+      ${statuses.map(v=>option(v,plain(v))).join("")}</select></label>
+    <label>级别<select id="filter-severity">${option("","全部级别")}${["阻断","重要","提示","正常"].map(v=>option(v,plain(v))).join("")}</select></label>
     <label>查找分组<input id="filter-search" type="search" placeholder="月份、品类或单元格"></label>
     <label>排序<select id="filter-order">${option("priority","处理优先级")}${option("descending","指标内差额绝对值 ↓")}${option("ascending","指标内差额绝对值 ↑")}</select></label>
     <button type="button" id="clear-filters">重置</button></div>
@@ -321,18 +462,18 @@ function reviewOverview(result) {
     .filter(([, item]) => item.state === "未识别").map(([field]) => labels[key] + " · " + fields[field].label));
   const examples = chosen.flatMap((key) => (result.metrics[key].sql_checks?.business?.examples || [])
     .map((sample) => cells([labels[key], sample.bucket, measure(key,sample.reported), measure(key,sample.sql), measure(key,sample.expected),
-      sample.rule_check, sample.report_check])));
+      plain(sample.rule_check), plain(sample.report_check)])));
   return '<section class="overview"><h3>文档与 SQL 核验</h3>' +
     (docs.length ? "<details><summary>文档核对 · 未识别 " + missing.length + " 项</summary>" +
       table(["指标", "字段", "状态", "本次取值", "原文依据或待核实项"], docs) + "</details>" +
       (missing.length ? '<p class="mapping-note">未识别字段　' + esc(missing.join("、")) + "</p>" : "") : "") +
     (checks.length ? '<div class="check-list">' + checks.map((c) => '<p><strong>' +
-      esc(labels[c.metric]) + " · " + esc(c.category) + "</strong>" + esc(c.message) + "</p>").join("") + "</div>" : "") +
+      esc(labels[c.metric]) + " · " + esc(plain(c.category)) + "</strong>" + esc(plain(c.message)) + "</p>").join("") + "</div>" : "") +
     (examples.length ? '<details><summary>查看业务 SQL 差异样例（每项最多 20 组）</summary>' +
-      table(["指标", "分组", "报表", "业务 SQL", "确认口径重算", "SQL 对口径", "SQL 对报表"], examples) + "</details>" : "") +
-    (changes.length ? '<h3>口径变更 · ' + changes.length + ' 项</h3>' +
+      table(["指标", "分组", "报表", "业务 SQL", "按规则算出的值", "SQL 对计算规则", "SQL 对报表"], examples) + "</details>" : "") +
+    (changes.length ? '<h3>计算规则变更 · ' + changes.length + ' 项</h3>' +
       table(["指标", "上次运行", "变更前 → 变更后"], changes.map((c) =>
-        cells([labels[c.metric], "#" + c.baseline_id, c.description]))) : "") + "</section>";
+        cells([labels[c.metric], "#" + c.baseline_id, plain(c.description)]))) : "") + "</section>";
 }
 
 function runContext(result,interactive) {
@@ -341,48 +482,49 @@ function runContext(result,interactive) {
   const state = result.state_mapping;
   return (result.unverifiable || []).map(g=>'<p class="issue">无法复验 · ' +
     (interactive ? '<a href="/#run-' + Number(g.original) + '" target="_blank" rel="noopener">原报告 #' + Number(g.original) + "</a>" : "原报告 #" + Number(g.original)) +
-    " · " + esc(labels[g.metric] + " · " + g.bucket + " · " + g.reason) + "</p>").join("") +
+    " · " + esc(labels[g.metric] + " · " + g.bucket + " · " + plain(g.reason)) + "</p>").join("") +
     Object.entries(result.formats || {}).map(([k,opts])=>"<p>" + esc(k + " 表 · " +
       [opts.decimal==="comma"?"逗号小数":opts.decimal?"点号小数":"",opts.date_order==="mdy"?"月日年":opts.date_order?"日月年":""].filter(Boolean).join(" · ")) + "</p>").join("") +
     (state?.mapping ? '<details class="report-extra"><summary>订单状态映射 · ' + esc(state.version.slice(0,12)) + "</summary>" +
       table(["原值","规范值"],Object.entries(state.mapping).map(cells)) +
       table(["映射前","行数"],Object.entries(state.before).map(cells)) +
       table(["映射后","行数"],Object.entries(state.after).map(cells)) + "</details>" : "") +
-    (gaps.length ? '<p class="issue evidence-notice">本次有 ' + gaps.length + " 项口径无文档依据，" +
-      (result.strict_evidence ? "相关指标已阻断。" : "已逐项确认。通过仅代表与本次确认的口径一致。") + "</p>" +
-      table(["指标", "字段", "本次取值", "来源", "文档状态"], gaps.map(g =>
-        cells([labels[g.metric], g.label, fields[g.field]?.options?.[String(g.value)] ?? (Array.isArray(g.value) ? g.value.join("、") : g.value), g.source, g.state]))) : "") +
+    (gaps.length ? '<p class="issue evidence-notice">本次有 ' + gaps.length + " 项计算规则无文档依据，" +
+      (result.strict_evidence ? "相关指标算不了。" : "已逐项确认，确认来源见下表。") + "</p>" +
+      table(["指标", "字段", "本次取值", "取值来源", "确认来源", "文档状态"], gaps.map(g =>
+        cells([labels[g.metric], g.label, fields[g.field]?.options?.[String(g.value)] ?? (Array.isArray(g.value) ? g.value.join("、") : g.value),
+          g.source, result.strict_evidence ? "未确认" : g.source === "历史确认" ? "沿用历史确认" : "本次确认", g.state]))) : "") +
     '<details class="report-extra"><summary>单位与业务时点</summary>' +
-    table(["指标","单位","依据"], Object.values(definitions).map(d=>cells([d.label,d.unit,d.unit_source]))) +
-    table(["数据快照","退款截止","状态时点","时区"], [cells([times.snapshot,times.refund,times.status,times.timezone])]) +
+    table(["指标","单位","依据"], Object.values(definitions).map(d=>cells([d.label,d.unit,plain(d.unit_source)]))) +
+    table(["数据快照","退款截止","状态时点","时区"], [cells([times.snapshot,times.refund,times.status,times.timezone].map(v=>v || "未提供"))]) +
     "</details>";
 }
 
 function baselineTable(result) {
   const groupRows = Object.entries(result.group_baselines || {}).flatMap(([metric, groups]) =>
-    Object.entries(groups).map(([bucket, item]) => cells([labels[metric], bucket, item.source, item.version?.slice(0,12),
-      measure(metric,item.reported), item.reason || "可比"])));
-  return baselineSummary(result.baseline_info, labels) +
-    table(["指标","分组","来源","基线版本","基线报表值","可比性"], groupRows);
+    Object.entries(groups).map(([bucket, item]) => cells([labels[metric], bucket, plain(item.source), item.version?.slice(0,12),
+      item.bounds?.label || measure(metric,item.reported), plain(item.reason) || "可比"])));
+  return baselineSource(result.provenance) + baselineSummary(result.baseline_info, labels) +
+    table(["指标","分组","来源","标准值版本",standardLabel(result.baseline_info?.standard),"可比性"], groupRows);
 }
 
 function trialTable(result) {
   const trials = Object.entries(result.metrics).flatMap(([metric, m]) => (m.trials || []).map(t =>
-    cells([labels[metric], t.title, t.skipped ? "未试算" : t.state, t.matched.join("、") || "—",
+    cells([labels[metric], plain(t.title), t.skipped ? "未试算" : t.state, t.matched.join("、") || "—",
       t.regressions?.length, Object.entries(t.residuals || {}).map(([b,n])=>b + " " + (n == null ? "缺组" : measure(metric,n,true))).join("、"),
-      t.skipped || Object.entries(t.reductions).map(([bucket,n]) => bucket + " " + measure(metric,n,true)).join("、") || "无可比差额"])));
-  return trials.length ? table(["指标","候选","证据","命中分组","原通过组转差数","剩余差额","各组绝对差额缩小量或未试算原因"],trials) : "";
+      plain(t.skipped) || Object.entries(t.reductions).map(([bucket,n]) => bucket + " " + measure(metric,n,true)).join("、") || "无可比差额"])));
+  return trials.length ? table(["指标","候选","证据","命中分组","试算后新增不符组数","剩余差额","各组绝对差额缩小量或未试算原因"],trials) : "";
 }
 
 function historyChanges(result) {
   const partial = result.uncompared.length > 0;
   const drift = result.drift.length
-    ? table(["指标", "分组或变更", "基线编号", "基线状态或指纹", "当前状态或指纹", "基线重算值", "当前重算值", "基线报表值", "当前报表值", "基线差值", "当前差值"],
+    ? table(["指标", "分组或变更", "标准值编号", "标准值状态或指纹", "当前状态或指纹", "上次按规则算出的值", "当前按规则算出的值", "标准值", "当前报表上的值", "标准值差值", "当前差值"],
       result.drift.map((row) => cells([labels[row.metric], row.bucket, row.baseline_id ?? result.baseline,
-        row.before, row.after, measure(row.metric,row.before_expected), measure(row.metric,row.after_expected),
+        plain(row.before), plain(row.after), measure(row.metric,row.before_expected), measure(row.metric,row.after_expected),
         measure(row.metric,row.before_reported), measure(row.metric,row.after_reported), measure(row.metric,row.before_delta,true), measure(row.metric,row.after_delta,true)])))
     : "<p>" + (!result.baseline && !result.baseline_info ? "找到可比的历史运行后将显示漂移。" :
-      partial ? "部分结果缺少可比基线，已比较的分组没有变化。" : "可对比的校验结果没有变化。") + "</p>";
+      partial ? "部分结果缺少可比标准值，已比较的分组没有变化。" : "可对比的校验结果没有变化。") + "</p>";
   const skipped = partial ? '<p class="mapping-note">未进入漂移比较 · ' +
     esc(result.uncompared.map((metric) => {
       const groups = result.uncompared_groups?.[metric];
@@ -394,27 +536,27 @@ function historyChanges(result) {
 function reportExtras(result, rows, interactive) {
   const c = result.conclusion;
   const issueCount = result.issues_total ?? result.issues?.length ?? 0;
-  const risks = result.risks.map(r => `<p>${esc(r.title)} · ${r.count} 处</p>${detail("定位 SQL",r.sql)}`).join("");
+  const risks = result.risks.map(r => `<p>${esc(plain(r.title))} · ${esc(plain(r.scope || r.count + " 处"))}</p>${detail("定位 SQL",r.sql)}`).join("");
   const series = Object.keys(labels).map(key=>({key,series:rows.filter(r=>r.metric===key && !r.missing)
     .sort((a,b)=>a.bucket.localeCompare(b.bucket))})).filter(m=>m.series.length>1 &&
       m.series.every(r=>/^\d{4}-\d{2}$/.test(r.bucket)) && m.series.some(r=>r.reported!=null || r.expected!=null));
   const trends = series.map(item=>`<h4>${esc(labels[item.key])}</h4>${trend(item)}`).join("");
-  const context = `<p>${esc(c.period)}</p><p>${esc(c.scope)}</p>${c.policies.map(p=>"<p>"+esc(p)+"</p>").join("")}
-    <p>${esc(c.retest)}</p>${runContext(result,interactive)}`;
+  const context = `<p>${esc(c.period)}</p><p>${esc(plain(c.scope))}</p>${c.policies.map(p=>"<p>"+esc(p)+"</p>").join("")}
+    <p>${esc(plain(c.retest))}</p>${runContext(result,interactive)}`;
   const proofs = table(["指标","证据","涉及分组","说明"],result.proofs.map(p=>
-    cells([labels[p.metric],p.state,p.buckets.join("、"),p.title+"。"+p.note])));
+    cells([labels[p.metric],p.state,p.buckets.join("、"),plain(p.title+"。"+p.note)])));
   const trialCount = Object.values(result.metrics).reduce((n,m)=>n+(m.trials?.length || 0),0);
   const diagnostic = (result.diagnostic_tables || []).map(t =>
-    `<details class="report-extra" ${t.title === "隔离影响" ? "open" : ""}><summary>${esc(t.title)} · ${t.rows.length} 条</summary>
-      <p>${esc(t.note)}${t.title === "隔离影响" ? "为对照未隔离的结果，工作台会额外重算一次，校验耗时会增加。" : ""}</p>${t.rows.length ? table(t.headers,t.rows.map(cells)) : ""}</details>`).join("");
-  return diagnostic + `<details class="report-extra"><summary>覆盖范围与口径依据</summary>${context}
+    `<details class="report-extra"><summary>${esc(plain(t.title))} · ${t.rows.length} 条</summary>
+      <p>${esc(plain(t.note))}${t.title === "隔离影响" ? "为对照保留全部行的结果，工作台会额外重算一次，校验耗时会增加。" : ""}</p>${t.rows.length ? table(t.headers.map(plain),t.rows.map(values => cells([...values.slice(0,-1), plain(values.at(-1))]))) : ""}</details>`).join("");
+  return diagnostic + `<details class="report-extra"><summary>覆盖范围与计算规则依据</summary>${context}
       ${reviewOverview(result)}${Object.keys(labels).map(key=>renderMetricEvidence(key,result.metrics[key])).join("")}</details>
-    <details class="report-extra"><summary>数据质量与源表风险 · 行级问题 ${issueCount} 项 · 风险 ${result.risks.length} 类</summary>
+    <details class="report-extra"><summary>数据质量与源表风险 · 行级问题 ${issueCount} 项 · 风险 ${result.risks.length} 类 · 导入警告 ${result.quality?.warnings?.length || 0} 项</summary>
       ${issueSummary(result, issueCount)}${qualityPanel(result.quality)}${risks}</details>
-    <details class="report-extra"><summary>基线与历史变化 · 漂移 ${result.drift.length} 条 · 未完全比较 ${result.uncompared.length} 项指标</summary>
+    <details class="report-extra"><summary>标准值与历史变化 · 漂移 ${result.drift.length} 条 · 未完全比较 ${result.uncompared.length} 项指标</summary>
       ${historyChanges(result)}${baselineTable(result)}</details>
-    ${result.proofs.length || trialCount ? `<details class="report-extra"><summary>偏差证据与候选试算 · ${trialCount} 条候选</summary>
-      <p>可复现仅表示数值吻合。更改规则前请核对业务 SQL 和原通过组转差数。</p>${trialTable(result)}${result.proofs.length ? proofs : ""}</details>` : ""}
+    ${result.proofs.length || trialCount ? `<details class="report-extra"><summary>偏差证据与可能原因试算 · ${trialCount} 条候选</summary>
+      <p>可复现仅表示数值吻合。更改规则前请核对业务 SQL 和试算后新增不符组数。</p>${trialTable(result)}${result.proofs.length ? proofs : ""}</details>` : ""}
     ${trends ? '<details class="report-extra"><summary>月度核对趋势</summary>'+trends+'</details>' : ""}`;
 }
 
@@ -424,18 +566,20 @@ function reportHeading(result, interactive) {
     Date.parse(v+"-01")-Date.parse(months[i-1]+"-01")<=32*86400000)
     ? months[0]+" 至 "+months.at(-1) : months.join("、");
   return `<div class="section-title report-header"><div><h2>稽核报告 #${result.id} · ${esc(period || "期间未记录")}</h2>
-    <p>${esc(result.mode==="excel" ? "业务方报表" : modes[result.mode] || "旧版记录")}</p>
-    <p>${esc(result.name)} · ${esc(localTime(result.created))} · ${esc(result.engine)}</p></div>
+    <p>${esc(result.baseline_info?.standard ? plain(result.baseline_info.source) + " · " + standardLabel(result.baseline_info.standard) + " · " + plain(result.baseline_info.version_note) :
+      result.mode==="excel" ? "业务方报表" : modes[result.mode] || "旧版记录")}</p>
+    <p>${esc(result.name)} · ${esc(localTime(result.created))} · ${esc(plain(result.engine))}</p></div>
     ${interactive ? `<div class="report-actions">
-      <details><summary>基线工具</summary><div><button id="export-computed" ${result.cloud_origin ? "" : "hidden"}>导出检查结果 Excel</button>
-      <button id="freeze">冻结为基线快照</button>${promptDetails(result.prompt)}</div></details>
-      <a class="md-export" href="/api/markdown/${result.id}" download>导出 Markdown</a>
+      ${result.demo ? '<button id="clear-demo" type="button">清除此示例记录</button>' : ''}
+      <details><summary>标准值工具</summary><div><button id="export-computed" ${result.cloud_origin ? "" : "hidden"}>导出检查结果 Excel</button>
+      <button id="freeze">冻结为标准值快照</button>${promptDetails(result.prompt)}</div></details>
+      <button type="button" class="md-export">导出 Markdown</button>
       <button id="download">导出 HTML</button></div>` : "<p>全量报告 · 不受页面筛选影响</p>"}</div>`;
 }
 
 function isolationLabel(run) {
   const count = run.isolation?.count || 0;
-  return count ? "隔离 " + count + " 行" : "未隔离";
+  return count ? "排除 " + count + " 行" : "未排除行";
 }
 
 function comparisonTable(matrix, choices) {
@@ -447,13 +591,13 @@ function comparisonTable(matrix, choices) {
     return title + " · " + short + (conditions.length > 1 ? " 等 " + conditions.length + " 项" : "");
   });
   function cell(value) {
-    if (value.expected === undefined) return '<td class="compare-missing">' + esc(value.status) + '</td>';
+    if (value.expected === undefined) return '<td class="compare-missing">' + esc(plain(value.status)) + '</td>';
     const change = value.change ? ' <strong>（' + esc(value.change) + '）</strong>' : '';
     const tone = value.gap?.startsWith("缩小") ? "better" : value.gap?.startsWith("扩大") ? "worse" : "";
     const gap = value.gap ? ' <strong class="' + tone + '">（' + esc(value.gap) + '）</strong>' : '';
-    const reason = value.reason ? '<small>' + esc(value.reason) + '，不计算变化</small>' : '';
-    return '<td><div>重算 ' + esc(value.expected) + change + '</div><div>报表 ' + esc(value.reported) +
-      '</div><div>偏差 ' + esc(value.difference) + gap + '</div>' + badge(value.status) + reason + '</td>';
+    const reason = value.reason ? '<small>' + esc(plain(value.reason)) + '，不计算变化</small>' : '';
+    return '<td><div>重算 ' + esc(value.expected) + change + '</div><div>' + (value.bounds ? '边界 ' + esc(value.bounds) : '报表 ' + esc(value.reported)) +
+      '</div><div>' + (value.bounds ? '边界距离 ' : '偏差 ') + esc(value.difference) + gap + '</div>' + badge(value.status) + reason + '</td>';
   }
   return table(["指标 / 分组", ...headers], matrix.rows.map(row =>
     '<tr><td><b>' + esc(row.label) + '</b><small>' + esc(row.bucket) + '</small></td>' +
@@ -469,12 +613,11 @@ async function bindRunComparison(result) {
     const matches = history.filter(r => r.mode === "excel" && r.comparison_key === result.comparison_key);
     const changed = history.some(r => r.mode === "excel" && r.name === result.name && r.comparison_key !== result.comparison_key);
     const notice = changed ? "同名文件的其他版本已排除。" : "";
-    panel.querySelector("summary").textContent = "同文件多次对比 · 本次打开共 " + matches.length + " 次";
+    panel.querySelector("summary").textContent = "同文件多次对比 · 历史共 " + matches.length + " 次";
     if (matches.length < 2) {
-      content.textContent = notice + "更改隔离条件后再次运行校验，即可在这里勾选同名且内容一致的文件记录。";
+      content.textContent = notice + "更改排除条件后再次运行校验，即可在这里勾选同名且内容一致的文件记录。";
       return;
     }
-    panel.open = true;
     const choices = new Map(matches.map(r => [r.id, r]));
     content.innerHTML = notice + '<div class="compare-choices" role="group" aria-label="选择要对比的运行">' +
       matches.map(r => {
@@ -500,7 +643,7 @@ async function bindRunComparison(result) {
         const matrix = await api("/api/history/compare", {run_ids});
         if (request !== current) return;
         summary.textContent = "已选 " + run_ids.length + " 次，以 #" + matrix.ids[0] +
-          " 为参照（优先最早的未隔离记录）。偏差 = 报表 − 重算，扩大或缩小按偏差绝对值计算。";
+          " 为参照（优先最早的未排除行记录）。期望值按报表减重算比较。区间或阈值显示到最近边界的距离。";
         target.innerHTML = comparisonTable(matrix, choices);
       } catch (error) {
         if (request === current) summary.textContent = error.message;
@@ -509,7 +652,7 @@ async function bindRunComparison(result) {
     content.addEventListener("change", update);
     update();
   } catch (error) {
-    panel.open = true;
+    panel.querySelector("summary").textContent = "同文件多次对比 · 历史读取失败";
     content.textContent = error.message;
   }
 }
@@ -521,22 +664,20 @@ function showReport(result, initial = false) {
   $("#empty").hidden = true;
   const root = $("#results"), rows = auditRows(result);
   const limited = Object.values(result.metrics).some(m=>m.drilldown_limited);
-  const body = `<div class="report-detail-title"><h3 id="audit-detail-heading" tabindex="-1">对账明细</h3>
+  const body = `<summary id="audit-detail-heading" tabindex="0">对账明细</summary><div class="report-detail-title">
     <button id="export-excel" type="button">导出筛选 Excel</button></div>
-    ${limited ? '<p class="issue">下钻已达上限，部分分组未附明细。</p>' : ""}${filterBar(rows)}`;
+    ${limited ? '<p class="issue">查看明细行已达上限，部分分组未附明细。</p>' : ""}${filterBar(rows)}`;
   root.innerHTML = reportHeading(result,true) + conclusionCard(result,rows) + metricSummary(result,true) +
     (result.mode === "excel" && result.comparison_key ?
       '<details id="run-compare" class="report-extra"><summary>同文件多次对比</summary><div class="compare-content">正在读取本次记录…</div></details>' : "") +
-    (result.conclusion.status==="数值通过" && !rows.some(r=>r.retest) ?
-      '<details class="report-extra" id="group-list"><summary>查看全部通过分组 · '+rows.length+' 组</summary>'+body+'</details>' :
-      '<section class="report-section" id="group-list">'+body+'</section>') +
+    '<details class="report-extra" id="group-list" open>'+body+'</details>' +
     reportExtras(result,rows,true) + '<div id="accepted-review"></div>' + agentPanel();
   workspaceState(true);
   bindFilters(rows);
   bindRunComparison(result);
   bindAgent(result.id);
   $("#export-computed").onclick = async e => {
-    if (!confirm("将导出报告 #" + result.id + " 的口径可复现性检查结果。该文件不能作为独立业务证据。")) return;
+    if (!confirm("将导出报告 #" + result.id + " 的计算规则可复现性检查结果。该文件不能作为独立业务证据。")) return;
     const button = e.currentTarget;
     button.disabled = true;
     try {
@@ -546,6 +687,33 @@ function showReport(result, initial = false) {
     finally { button.disabled = false; }
   };
   $("#freeze").onclick = () => openFreeze(result);
+  if (result.demo) {
+    $("#freeze").hidden = true;
+    $("#clear-demo").onclick = async () => {
+      try {
+        await api("/api/demo/clear",{run_id:result.id});
+        if (report === result) {
+          report = null;
+          root.replaceChildren();
+          workspaceState(false);
+          $("#empty").hidden = !!imported;
+        }
+        await refreshHistory();
+      } catch(error) { window.alert(error.message); }
+    };
+  }
+  $(".md-export").onclick = async event => {
+    const button = event.currentTarget;
+    button.disabled = true;
+    try {
+      const consent = await confirmReport(result.id, "markdown");
+      if (!consent) return;
+      const response = await fetch("/api/markdown/"+result.id,{headers:{"X-Audit-Confirmed":consent.stamp}});
+      if (!response.ok) throw new Error((await response.json()).error);
+      downloadBlob(await response.blob(),"audit-"+result.id+".md");
+    } catch(error) { window.alert(error.message); }
+    finally { button.disabled = false; }
+  };
   $("#download").addEventListener("click", downloadReport);
   if (!initial) root.scrollIntoView({block: "start"});
 }
@@ -559,8 +727,8 @@ function readingReport(result, review) {
   const rows = auditRows(result);
   const content = document.createElement("section");
   content.id = "results";
-  content.innerHTML = reportHeading(result,false) + conclusionCard(result,rows) + metricSummary(result,false) +
-    '<section class="report-section"><h3>全部对账明细</h3>' + detailTable(rows,false) + "</section>" +
+  content.innerHTML = reportHeading(result,false) + conclusionCard(result,rows,false) + metricSummary(result,false) +
+    '<details class="report-extra" open><summary>全部对账明细</summary>' + detailTable(rows,false) + "</details>" +
     acceptedReview(review) + reportExtras(result,rows,false);
   layoutTables(content);
   return content.outerHTML;
@@ -570,12 +738,14 @@ async function downloadReport() {
   const opened = report, button = $("#download");
   button.disabled = true;
   try {
+    const consent = await confirmReport(opened.id, "html");
+    if (!consent) return;
     const [response,review] = await Promise.all([fetch("/style.css"),api("/api/agent/status/"+opened.id)]);
     if (!response.ok) throw new Error("无法读取样式。");
     const css = await response.text();
     if (report !== opened) return;
     const html = `<!doctype html><html lang="zh-CN"><meta charset="utf-8"><meta name="viewport" content="width=device-width">
-      <title>稽核报告 #${opened.id}</title><style>${css}</style><main>${readingReport(opened,review)}</main></html>`;
+      <title>稽核报告 #${opened.id}</title><style>${css}</style><main>${readingReport(consent.report,review)}</main></html>`;
     downloadText(html, "text/html;charset=utf-8", "指标稽核报告-" + opened.id + ".html");
   } catch (error) {
     window.alert("导出失败，" + error.message);
@@ -585,7 +755,7 @@ async function downloadReport() {
 function badge(value) {
   const tone = {"正常":"ok","通过":"ok","结果一致":"ok","未提供":"info","有差异":"warn","已修复":"ok","已确认原因":"ok","重要":"warn","提示":"notice",
     "数值偏差":"warn","待查":"notice","误报":"info","已识别":"ok","未识别":"notice","文档冲突":"block"}[value] || "block";
-  return `<span class="badge ${tone}">${esc(value)}</span>`;
+  return `<span class="badge ${tone}">${esc(plain(value))}</span>`;
 }
 function fmt(n, digits = 2) {
   return Number(n).toLocaleString("zh-CN", {maximumFractionDigits: digits});
@@ -643,5 +813,5 @@ function plot(item) {
 }
 function trend(item) {
   const last = item.series.at(-1);
-  return `<div class="legend"><span>报表值</span><span>重算值</span><small>${last.bucket}　${measure(item.key,last.reported)} / ${measure(item.key,last.expected)}</small></div>` + plot(item);
+  return `<div class="legend"><span>报表上的值</span><span>按规则算出的值</span><small>${last.bucket}　${measure(item.key,last.reported)} / ${measure(item.key,last.expected)}</small></div>` + plot(item);
 }

@@ -1,6 +1,7 @@
 """Independent frozen observations and per-group comparison evidence."""
 from contextlib import closing
 from datetime import datetime, timezone
+from decimal import Decimal
 from hashlib import file_digest, sha256
 from http.client import HTTPException
 import json
@@ -41,10 +42,32 @@ def missing(run, metric):
     return "不可验证，缺少" + "、".join(fields) if fields else ""
 
 
+def policy_change(prior, spec):
+    if prior.get("standard") != spec.get("standard"):
+        return "基线类型或边界不同，不可直接比较漂移。"
+    if prior.get("tolerance") and spec.get("tolerance"):
+        if any(Decimal(prior["tolerance"][k]) != Decimal(spec["tolerance"][k]) for k in ("absolute", "relative")):
+            return "容差不同，不可直接比较漂移。"
+        if Decimal(prior["materiality"]) != Decimal(spec["materiality"]):
+            return "重要性阈值不同，不可直接比较漂移。"
+    return ""
+
+
 def same_version(prior, spec):
     if prior.get("calculation_version") and spec.get("calculation_version"):
         return prior["calculation_version"] == spec["calculation_version"]
     return bool(prior.get("version")) and prior["version"] == spec.get("version")
+
+
+def scope_change(old, current):
+    # Older frozen snapshots carry timing but no mapping. Flag this in describe().
+    legacy_snapshot = old.get("frozen") and not old.get("mapping_hash")
+    if not legacy_snapshot and old.get("mapping_hash") != current.get("mapping_hash"):
+        return "字段映射不同" if old.get("mapping_hash") and current.get("mapping_hash") else "缺少字段映射指纹"
+    before, after = old.get("timing") or {}, current.get("timing") or {}
+    changed = [label for key, label in audit.TIME_LABELS.items()
+               if before.get(key, "未提供") != after.get(key, "未提供")]
+    return "业务时点不同（" + "、".join(changed) + "）" if changed else ""
 
 
 def mismatch(old, current, key, *, history=False):
@@ -57,8 +80,12 @@ def mismatch(old, current, key, *, history=False):
         return ("跨期对比，跨期/不可比。仅基线有 " + ("、".join(sorted(before-after)) or "无")
                 + "，仅本次有 " + ("、".join(sorted(after-before)) or "无"))
     prior = definitions(old)[key]
+    if reason := policy_change(prior, spec):
+        return reason
     if not same_version(prior, spec) or (key not in audit.BUILTINS and prior["sql_hash"] != spec["sql_hash"]):
         return "口径变更，不参与数值漂移比较。"
+    if history or old.get("frozen"):
+        return scope_change(old, current)
     return ""
 
 
@@ -71,6 +98,8 @@ def freeze(db, run, payload):
     if run["mode"] not in ("excel", "custom_base"):
         raise ValueError("旧版模拟记录不能冻结为基线，请按原文件重新运行。")
     saved["mode"] = run["mode"]
+    if run.get("mapping_hash"):
+        saved["mapping_hash"] = run["mapping_hash"]
     saved["session_id"] = run.get("session_id")
     if run.get("mode") == "custom_base" and run.get("report_months") != run["months"]:
         raise ValueError("自选文件的期间缺失或不一致，请先核实期间再冻结。")
@@ -82,7 +111,7 @@ def freeze(db, run, payload):
         if reason := missing(run, key):
             raise ValueError(reason)
         saved["metrics"][key] = {"rows": [
-            {field: row[field] for field in ("bucket", "status", "expected", "reported", "difference")}
+            {field: row[field] for field in ("bucket", "status", "expected", "reported", "difference", "bounds", "outcome") if field in row}
             for row in rows]}
     if not saved["metrics"]:
         raise ValueError("本次运行没有可冻结的对账分组。")
@@ -287,6 +316,8 @@ def describe(current, prior, kind):
         source += " · " + prior["name"]
     summary = {"kind": kind, "source": source, "months": prior.get("months"), "metrics": {},
                "frozen": prior.get("frozen"), "reports_hash": prior.get("reports_hash")}
+    if prior.get("provenance"):
+        summary["provenance"] = prior["provenance"]
     for key in current["rules"]:
         old = prior["metrics"].get(key, {})
         rows = old.get("rows", [])
@@ -303,7 +334,9 @@ def describe(current, prior, kind):
                                    "sql_hash": spec.get("sql_hash"), "business_hash": old.get("fingerprint")}
     if kind == "cloud" and (origin := current.get("cloud_origin")):
         summary["version_note"] = f"{origin['model']} · {current['name']} · {origin['usage']}。{origin['scope']}"
-    if kind == "external":
+    if kind == "snapshot" and not prior.get("mapping_hash"):
+        summary["version_note"] = "该快照未保存字段映射指纹，请人工确认取数列一致。"
+    elif kind == "external":
         summary["version_note"] = "外部文件仅提供报表值。版本为核对时采用的本地口径，外部生成口径不可验证。"
     elif kind == "business":
         summary["version_note"] = "版本为核对时采用的本地口径。业务 SQL 另记指纹，请核实其期间筛选。"
