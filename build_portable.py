@@ -1,4 +1,4 @@
-"""Build a Windows x64 ZIP from pinned, verified artifacts. Run from a clean source tree."""
+"""校验嵌入版 Python 与 wheel 的 SHA-256 及干净 `metrics.json`，仅按白名单组装 Windows x64 便携 ZIP。"""
 import argparse
 from hashlib import sha256
 from pathlib import Path
