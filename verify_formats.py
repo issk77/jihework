@@ -1,4 +1,4 @@
-"""Synthetic format cases. Run directly for the full local matrix."""
+"""运行合成格式矩阵：日期/金额解析、19 万行大表、Calamine 与 openpyxl 混合读取对照及取消操作。"""
 from contextlib import closing
 from datetime import date
 from pathlib import Path
