@@ -1,4 +1,4 @@
-"""Offline check for the unpacked Windows release using a disposable database."""
+"""对解压后的便携包做离线自检：核对运行时边界，用一次性 SQLite 跑三笔订单并清理记录。"""
 import json
 from pathlib import Path
 from tempfile import TemporaryDirectory
