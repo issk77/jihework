@@ -1,4 +1,4 @@
-"""Offline regression for the attributed UCI Online Retail II derivative in samples/."""
+"""校验本地 UCI Online Retail II 改编夹具的 SHA-256 与三处已知偏差，缺文件时明确跳过。"""
 from decimal import Decimal
 from pathlib import Path
 import unittest
