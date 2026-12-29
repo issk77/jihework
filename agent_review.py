@@ -1,4 +1,4 @@
-"""Bounded local agent jobs and a JSON handoff for other agents."""
+"""启动有边界的本地 Agent 复核任务，校验其证据范围并产出可人工采纳/驳回的结论交接。"""
 
 from contextlib import closing
 from datetime import datetime, timezone
