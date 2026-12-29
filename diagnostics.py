@@ -1,4 +1,4 @@
-"""Evidence from the same confirmed rules, original file coordinates and local reruns."""
+"""计算排除行影响和单元格级偏差定位，并统一报告与看板共用的诊断表格。"""
 from collections import defaultdict
 from decimal import Decimal
 
