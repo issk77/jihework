@@ -1,4 +1,4 @@
-"""Read common Excel containers without an application or an import template."""
+"""统一读取 Excel/CSV/TSV：优先 Calamine，遇公式或特殊 XML 回退 openpyxl，并处理 `.xls/.xlsb`、编码检测与按表降级。"""
 
 import csv
 import operations
