@@ -1,4 +1,4 @@
-"""Explicit, one-use upload of complete worksheet data, separate from audit snapshots."""
+"""在用户明确授权后一次性上传整本 Excel 非空行供 AI 数据探索，与稽核快照隔离。"""
 
 from contextlib import ExitStack
 from itertools import zip_longest
