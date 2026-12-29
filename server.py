@@ -1,4 +1,4 @@
-"""Serve the audit dashboard on this computer and keep run history in SQLite."""
+"""本机 HTTP 服务与全部 `/api/*` 路由；串联导入、稽核、历史库、导出确认和静态页面，支持 `--port`、`--history`、`--open`。"""
 
 import argparse
 import logging
