@@ -1,4 +1,4 @@
-"""Optional OpenAI-compatible JSON model integration."""
+"""封装 OpenAI 兼容接口的 JSON 请求，供口径解析、SQL 生成和指标草稿等可选功能调用。"""
 
 import json
 import os
