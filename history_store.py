@@ -1,4 +1,4 @@
-"""Versioned local history, shared by the dashboard and review jobs."""
+"""维护 `data/history.sqlite3` 的表结构、升级备份、清理保留策略与历史工作簿查询。"""
 from contextlib import closing
 from datetime import datetime, timezone
 import json
