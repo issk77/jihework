@@ -30,8 +30,13 @@ jobs:
       - name: Check browser script syntax
         run: |
           node --check web/app.js
+          node --check web/dashboard.js
           node --check web/report.js
+      - name: Verify offline dashboard wiring
+        run: python -B verify_dashboard.py
       - name: Run generated workbook and offline model tests
         run: python -B verify_ci.py
+      - name: Verify synthetic report deviations
+        run: python -B verify_sample.py
       - name: Verify approvals, concurrency, version restore and historical exports
         run: python -B verify_drafts.py

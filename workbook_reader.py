@@ -2,8 +2,11 @@
 
 import csv
 import operations
+import sys
 from contextlib import closing, contextmanager, ExitStack
 from datetime import date, datetime
+from importlib.machinery import EXTENSION_SUFFIXES
+from importlib.util import find_spec
 from itertools import islice
 from pathlib import Path
 from zipfile import BadZipFile, ZipFile
@@ -14,6 +17,30 @@ from openpyxl.utils.exceptions import InvalidFileException
 
 XML_FORMATS = {".xlsx", ".xlsm", ".xltx", ".xltm"}
 BINARY_FORMATS = {".xls", ".xlsb"}
+
+
+def load_calamine():
+    """统一启动、自检和二进制工作簿的依赖诊断。"""
+    try:
+        import python_calamine
+        if not hasattr(python_calamine, "CalamineWorkbook") or not hasattr(python_calamine, "CalamineError"):
+            raise ImportError("缺少 Calamine 接口")
+        return python_calamine
+    except (ImportError, OSError) as error:
+        spec = find_spec("python_calamine")
+        version = f"Python {sys.version_info.major}.{sys.version_info.minor}"
+        if spec is None:
+            reason = "未安装 python-calamine，或当前解释器未找到该依赖"
+        else:
+            files = [p.name for folder in spec.submodule_search_locations or ()
+                     for p in Path(folder).glob("_python_calamine.*") if p.suffix in (".pyd", ".so")]
+            if files and not any("_python_calamine" + suffix in files for suffix in EXTENSION_SUFFIXES):
+                reason = ("python-calamine 原生库与当前 Python 版本或平台不匹配，找到 "
+                          + "、".join(files) + "，需要 _python_calamine" + EXTENSION_SUFFIXES[0])
+            else:
+                reason = "python-calamine 已安装，但原生库缺失或加载失败，请检查安装完整性及 DLL 依赖"
+        raise ImportError(f"{version} · {reason}。源码版请用当前解释器按 requirements.txt 安装依赖，"
+                          "便携版请重新完整解压。") from error
 
 
 def excel_path(raw_path):
@@ -79,13 +106,13 @@ def xml_value(value):
 @contextmanager
 def fast_workbook(path):
     try:
-        from python_calamine import CalamineWorkbook, CalamineError
+        calamine = load_calamine()
     except ImportError as exc:
         raise ReaderFallback from exc
     try:
-        with closing(CalamineWorkbook.from_path(path)) as book:
+        with closing(calamine.CalamineWorkbook.from_path(path)) as book:
             yield BinaryWorkbook(book, xml=True)
-    except (CalamineError, OverflowError) as exc:
+    except (calamine.CalamineError, OverflowError) as exc:
         raise ReaderFallback from exc
 
 
@@ -146,13 +173,13 @@ def open_workbook(path, *, data_only=True):
             raise ValueError(f"文件读取失败「{path.name}」。请检查文件完整性、访问权限和打开密码。") from error
         return
     try:
-        from python_calamine import CalamineError, CalamineWorkbook
+        calamine = load_calamine()
     except ImportError as error:
-        raise ValueError("读取 .xls 或 .xlsb 需要安装项目的 python-calamine 依赖。") from error
+        raise ValueError(f"无法读取 .xls 或 .xlsb。{error}") from error
     try:
-        with closing(CalamineWorkbook.from_path(path)) as book:
+        with closing(calamine.CalamineWorkbook.from_path(path)) as book:
             yield BinaryWorkbook(book)
-    except CalamineError as error:
+    except calamine.CalamineError as error:
         raise ValueError(f"文件读取失败「{path.name}」。请检查文件完整性、访问权限和打开密码。") from error
 
 

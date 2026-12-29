@@ -1,6 +1,7 @@
 """Versioned local history, shared by the dashboard and review jobs."""
 from contextlib import closing
 from datetime import datetime, timezone
+import json
 from pathlib import Path
 import sqlite3
 from hashlib import sha256
@@ -106,6 +107,18 @@ def connect(path):
         recovery = (f"关闭工作台，另存原库及其 -wal、-shm 文件，再将备份 {copy} 复制到 {path} 后重启。"
                     if copy else f"未提交本次迁移，请检查 {path} 的版本、权限和磁盘空间后重试。")
         raise ValueError(f"历史库升级失败，{error}。{recovery}") from error
+
+
+def prior_workbooks(db, run):
+    """Newest first, excluding the opened report and any runs created after it."""
+    if not run.get("workbook_key") or not run.get("mapping_hash") or run.get("demo"):
+        return
+    for row in db.execute("""
+        SELECT id, json_remove(result, '$.issues', '$.diagnostics', '$.quality', '$.monthly') AS result
+        FROM runs WHERE name=? AND mode=? AND id < ?
+        AND json_extract(result, '$.workbook_key')=? ORDER BY id DESC
+    """, (run["name"], run["mode"], run.get("id", 2**63-1), run["workbook_key"])):
+        yield row["id"], json.loads(row["result"])
 
 
 def cleanup(path, keep, confirm=False, *, preview=None):

@@ -10,6 +10,7 @@ from tempfile import TemporaryDirectory
 from openpyxl import load_workbook
 import contributions
 import audit
+import audit_summary
 from workbook_reader import open_workbook
 
 SAMPLE = Path(__file__).parent / "samples" / "OnlineRetailII.xlsx"
@@ -40,6 +41,15 @@ class RetailTest(unittest.TestCase):
         self.assertTrue(all(r["states"] == ["已支付"] and r["time_field"] == "下单时间" for r in rules.values()))
         rows = [r for result in run["metrics"].values() for r in result.get("rows", [])]
         self.assertEqual((len(rows), sum(r["status"] == "通过" for r in rows)), (36, 33))
+        card = audit_summary.conclusion(run)
+        highlights = {h["key"]: h for h in card["highlights"]}
+        self.assertEqual(len({h["advice"] for h in card["highlights"]}), 3)
+        self.assertIn("362 条「已取消」订单记录", highlights["gmv"]["cause"])
+        self.assertIn("净减 84,274.63 GBP", highlights["gmv"]["cause"])
+        self.assertIn("从 3,021 单变为 3,462 单", highlights["orders"]["cause"])
+        self.assertIn("63 行明细", highlights["units"]["cause"])
+        self.assertIn("净减 964 件", highlights["units"]["cause"])
+        self.assertIn("25 组", card["actions"][0])
         for key, bucket in CASES:
             result = run["metrics"][key]
             trial = next(t for t in result["trials"] if "全部状态" in t["title"])

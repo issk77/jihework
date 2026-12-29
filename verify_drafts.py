@@ -121,6 +121,53 @@ def verify_migration(run_id, key):
         assert db.execute("SELECT sql FROM business_sql WHERE run_id=? AND metric=?", (run_id, key)).fetchone()[0] == "SELECT 1"
 
 
+def verify_templates(call, confirm, rejected):
+    import audit
+    base = {"time_field": "下单时间", "states": ["已支付"], "deduplicate": True}
+    gmv = dict(base, deduct_discount=True, include_shipping=False, refund_cutoff="month_end")
+    keys = ("aov", "refund_rate", "repurchase_rate")
+    assert not set(keys).intersection(audit.METRICS)
+    for key in keys:
+        item = call("metrics/draft", {"template": key, "source_rule": gmv if key == "aov" else base,
+                                      "owner": "测试人员", "frequency": "每月"})
+        rejected("metrics/approve", {"id": item["id"], "confirmed": {"sql": True}})
+        assert confirm(item)["key"] == key
+    with closing(Workbook()) as book:
+        orders = book.active
+        orders.title = "订单主表"
+        orders.append(["order_id", "下单时间", "订单状态", "商品金额", "优惠金额", "用户ID"])
+        for oid, user in (("a","甲"), ("b","甲"), ("c","乙"), ("c","乙"), ("d","丙")):
+            orders.append([oid, "2026-01-01", "已取消" if oid == "d" else "已支付", 110, 10, user])
+        refunds = book.create_sheet("退款记录")
+        refunds.append(["order_id", "退款时间", "退款金额"])
+        refunds.append(["a", "2026-01-31", 20])
+        refunds.append(["a", "2026-01-31", 10])
+        refunds.append(["b", "2026-02-01", 20])
+        report = book.create_sheet("月报")
+        report.append(["月份", "客单价", "退款率", "复购率"])
+        report.append(["2026-01", 90, 1/3, 0.5])
+        book.save("derived.xlsx")
+    book = audit.load_input("derived.xlsx")
+    run = audit.run_audit(book, {k: {} for k in keys}, "excel")
+    for key, expected in zip(keys, (90, 1/3, 0.5)):
+        row, = run["metrics"][key]["rows"]
+        assert row["expected"] == expected and row["status"] == "通过", row
+        assert audit.run_definitions(run)[key]["owner"] == "测试人员"
+    assert "缺字段不可算" in audit.workbook_readiness(audit.load_input("fixture.xlsx"))["repurchase_rate"]["source"]
+    mismatch = audit.run_audit(book, {"aov": {}, "orders": dict(base, deduplicate=False)}, "excel")
+    assert "已审批规则" in mismatch["metrics"]["aov"]["blocked"]
+    aligned = audit.run_audit(book, {"aov": {}, "orders": base, "gmv": gmv}, "source")
+    values = {k: aligned["metrics"][k]["rows"][0]["expected"] for k in ("aov", "gmv", "orders")}
+    assert values["aov"] == values["gmv"] / values["orders"]
+    def current():
+        return next(s for s in call("metrics")["metrics"] if s["key"] == "aov")
+    changed = call("metrics/draft", {"template": "aov", "key": "aov", "version": current()["version"],
+                                     "source_rule": dict(gmv, deduct_discount=False)})
+    assert confirm(changed)["revision"] == 2
+    assert confirm(call("metrics/restore", {"key": "aov", "version": current()["version"], "revision": 1}))["revision"] == 3
+    assert current()["precision"] == 2 and current()["owner"] == "测试人员" and current()["source_rule"] == gmv
+
+
 def exercise():
     import audit
     import model
@@ -322,6 +369,9 @@ def exercise():
                 assert call("metrics/change", disabled)["revision"] == 3
                 assert key not in call("config")["labels"] and key not in call("import", {"path": workbook})["rules"]
                 assert call(f"history/{both['id']}") == both
+                query = next(q for q in both["conclusion"]["queries"] if q["key"] == key)
+                assert query["title"] == "已审批 SQL" and query["sql"] == draft["sql"]
+                assert query["fingerprint"] == audit.fingerprint(draft["sql"])
                 historic = {"key": key, "version": current()["version"], "revision": 1}
                 pending = call("metrics/restore", historic)
                 rejected("metrics/approve", {"id": pending["id"], "confirmed": {"sql": True}})
@@ -360,6 +410,9 @@ def exercise():
                     actual, = item["rows"]
                     assert actual["expected"] == expected and actual["status"] == "通过"
                     assert audit.run_definitions(nested)[approved["key"]]["sql_hash"] == audit.fingerprint(sql)
+                ask.reset_mock()
+                verify_templates(call, confirm, rejected)
+                ask.assert_not_called()
         finally:
             http.shutdown()
             thread.join()

@@ -782,7 +782,8 @@ function showInput(data, useModel, dates) {
     $("#gmv-unit").closest(".rule").querySelector(".approved").checked = false;
   };
   $("#period-detail").insertAdjacentHTML("beforeend", '<div id="metric-periods"></div>');
-  function showPeriods() {
+  let suggestedMonths;
+  function showPeriods(timeChanged = false) {
     const chosen = rulesFromForm(), months = new Set();
     const entries = Object.entries(chosen).map(([metric,rule]) => {
       const field = rule.time_field || (metric === "conversion" ? "会话时间" : "");
@@ -797,11 +798,17 @@ function showInput(data, useModel, dates) {
         (metric === "units" ? " · 品类报表没有月份列" : " · 仅明细 " + (missing.join("、") || "无") + " · 仅报表 " + (extra.join("、") || "无"))) + "</p>";
     });
     $("#metric-periods").innerHTML = entries.join("");
-    $("#period-panel").querySelectorAll("[data-month]").forEach(el=>{ el.checked = !months.size || months.has(el.value); });
-    $("#period-ok").checked = false;
+    const suggested = period.suggested.filter(m => !months.size || months.has(m)).join(",");
+    // 切换同一期间的指标时保留手选月份，不重复要求确认。
+    if (suggested !== suggestedMonths) {
+      $("#period-panel").querySelectorAll("[data-month]").forEach(el=>{ el.checked = !months.size || months.has(el.value); });
+      $("#period-ok").checked = false;
+      suggestedMonths = suggested;
+    }
+    if (timeChanged) $("#period-ok").checked = false;
   }
   $("#rule-list").onchange = e => {
-    if (e.target.matches(".approved,[data-field=time_field]")) showPeriods();
+    if (e.target.matches(".approved,[data-field=time_field]")) showPeriods(e.target.matches("[data-field=time_field]"));
   };
   showPeriods();
   $("#sql-schema").textContent = Object.entries({...data.schema, audit_periods: {month: "TEXT"}})
@@ -1031,19 +1038,22 @@ function bindMapping(data) {
   });
 }
 
+function ruleValues(row) {
+  const values = {};
+  for (const input of row.querySelectorAll("[data-field]")) {
+    const key = input.dataset.field;
+    const value = input.value.trim();
+    if (fields[key].type === "boolean") values[key] = value === "" ? null : value === "true";
+    else if (fields[key].type === "list") values[key] = value.split(/[、,，]/).map((part) => part.trim()).filter(Boolean);
+    else values[key] = value || null;
+  }
+  return values;
+}
+
 function rulesFromForm() {
   const rules = {};
   for (const row of $("#rule-list").querySelectorAll(".rule")) {
-    if (!row.querySelector(".approved").checked) continue;
-    const values = {};
-    for (const input of row.querySelectorAll("[data-field]")) {
-      const key = input.dataset.field;
-      const value = input.value.trim();
-      if (fields[key].type === "boolean") values[key] = value === "" ? null : value === "true";
-      else if (fields[key].type === "list") values[key] = value.split(/[、,，]/).map((part) => part.trim()).filter(Boolean);
-      else values[key] = value || null;
-    }
-    rules[row.dataset.metric] = values;
+    if (row.querySelector(".approved").checked) rules[row.dataset.metric] = ruleValues(row);
   }
   return rules;
 }
@@ -1380,6 +1390,8 @@ $("#history-close").onclick = () => $("#history-dialog").close();
 $("#add").addEventListener("click", () => openImport());
 function openImport(context = null) {
   pendingExploration = context;
+  $("#import-guide").hidden = Boolean(context || imported);
+  $("#model").checked = $("#combine-files").checked = false;
   $("#explore-import").hidden = !context;
   $("#extra-document").hidden = Boolean(context);
   $("#model-option").hidden = Boolean(context) || !(cloudConfig || serverModel);
@@ -1501,6 +1513,7 @@ function resetFiles(files = []) {
   chosenFiles = [...files];
   filePreview = null;
   $("#file-preview").replaceChildren();
+  $("#import-stage").textContent = "";
   $("#import-submit").textContent = "读入数据";
   if (files.length) $("#path").value = "";
   else $("#source-files").value = "";
@@ -1661,7 +1674,10 @@ async function selectedFiles() {
   if (chosenFiles.length) {
     if (chosenFiles.length > 32) throw new Error("一次最多 32 个文件，请按数据集拆分为多批。");
     const paths = [];
-    for (const file of chosenFiles) paths.push(await uploadFile(file));
+    for (const file of chosenFiles) {
+      $("#import-stage").textContent = "正在本机暂存文件 " + (paths.length + 1) + " / " + chosenFiles.length;
+      paths.push(await uploadFile(file));
+    }
     path = paths.join("\n");
   }
   if (!path) throw new Error("请选择文件或粘贴路径。");
@@ -1671,7 +1687,9 @@ async function selectedFiles() {
   if (new Set(paths).size !== paths.length) throw new Error("重复选入同一文件，请移除重复路径。");
   if (paths.length > 32) throw new Error("一次最多 32 个文件，请按数据集拆分为多批。");
   const inputs = [], sheets = [];
-  for (const file of independent ? paths : [path]) {
+  const datasets = independent ? paths : [path];
+  for (const file of datasets) {
+    $("#import-stage").textContent = "正在生成预览 " + (inputs.length + 1) + " / " + datasets.length;
     const preview = await api("/api/files/preview", {path:file});
     inputs.push({path:file, preview_digest:preview.digest});
     for (const sheet of preview.sheets) sheets.push({...sheet, name:independent ? file.split(/[\\/]/).pop() + " · " + sheet.name : sheet.name});
@@ -1681,6 +1699,8 @@ async function selectedFiles() {
       table(Array.from({length:Math.max(0,...sheet.rows.map(r=>r.length))}, (_,i)=>"列 " + (i+1)),
         sheet.rows.map(cells))).join("");
   filePreview = {...inputs[0], batch:inputs.slice(1)};
+  $("#import-stage").textContent = "预览完成 · " + sheets.length + " 张表，" +
+    (independent ? inputs.length + " 份独立数据" : "1 份数据") + "。请核对后确认读入。";
   return null;
 }
 
@@ -1696,9 +1716,11 @@ $("#import-form").addEventListener("submit", async (event) => {
     const selection = await selectedFiles();
     if (!selection || !$("#import-dialog").open) return;
     const {batch, ...first} = selection;
+    $("#import-stage").textContent = "正在识别工作表、映射字段并读取数据…";
     const data = await api("/api/import", {...first, model: useModel, document: $("#doc-text").value,
       ...(context ? {explore_run: context.run.id} : {}),
       ...(useModel && cloudConfig ? {cloud: cloudConfig} : {})});
+    $("#import-stage").textContent = "已读入 " + data.sheets.length + " 张表，正在核对历史确认记录…";
     const dates = await previousConfirmations(data).catch(() => ({}));
     if (!$("#import-dialog").open || pendingExploration !== context) return;
     showInput({...data,batch}, useModel, dates);
@@ -1712,6 +1734,7 @@ $("#import-form").addEventListener("submit", async (event) => {
     }
   } catch (error) {
     const output = $("#import-error");
+    $("#import-stage").textContent = "";
     if (filePreview && error.message.includes("重新预览")) { filePreview = null; $("#file-preview").replaceChildren(); }
     if (error.message.includes("应有且仅有一张")) {
       output.textContent = "当前服务仍要求旧模板。请双击项目的「启动看板.cmd」，在新打开的页面添加文件，无需改名。";
@@ -2022,7 +2045,8 @@ api("/api/config").then(async (config) => {
   }
   const catalog = $("#catalog-dialog"), list = $("#catalog-list"), status = $("#catalog-status");
   const preview = $("#metric-preview"), sample = $("#metric-sample");
-  let entries = [], editing = null;
+  let entries = [], editing = null, template = null;
+  const local = $("#metric-template");
 
   function openEditor(item, resume = false) {
     catalog.close();
@@ -2030,7 +2054,23 @@ api("/api/config").then(async (config) => {
     form.reset();
     editing = item?.key && item.version ? {key:item.key, version:item.version} : null;
     $("#metric-title").textContent = resume ? "审核指标草稿" : editing ? "修订指标" : "新增指标";
-    for (const key of ["label", "description", "grain", "column"]) {
+    template = item?.template;
+    local.hidden = !template;
+    $("#metric-model-fields").hidden = !!template;
+    for (const control of $("#metric-model-fields").querySelectorAll("input,select,textarea")) control.disabled = !!template;
+    generate.textContent = template ? "在本机生成待审核 SQL" : "发送并起草 SQL";
+    if (template) {
+      const base = template === "aov" ? "gmv" : "orders";
+      const source = $("#rule-list .rule[data-metric='"+base+"']");
+      const rule = item.source_rule || (source ? ruleValues(source) : {time_field:"下单时间",states:["已支付"],
+        deduplicate:true,deduct_discount:false,include_shipping:false,refund_cutoff:"month_end"});
+      const keys = base === "gmv" ? ["time_field","states","deduplicate","deduct_discount","include_shipping","refund_cutoff"] : ["time_field","states"];
+      local.innerHTML = "<h3>"+esc(item.label)+"</h3><p>"+esc(item.formula)+
+        "</p><p>仅在本机起草。审批后使用此处确认的固定规则，变更时请修订。"+
+        (base === "gmv" ? "请核对 GMV 和有效订单数是否使用相同的归月、状态和去重规则。" : "每笔订单按订单号去重。")+
+        '</p><div class="rule-fields">'+keys.map(key=>ruleField(key,rule[key] ?? "")).join("")+"</div>";
+    }
+    for (const key of ["label", "description", "grain", "column", "owner", "frequency"]) {
       if (item?.[key]) form.elements.namedItem(key).value = item[key];
     }
     dialog.showModal();
@@ -2048,7 +2088,7 @@ api("/api/config").then(async (config) => {
       checks.append(label);
     }
     preview.disabled = !imported;
-    sample.textContent = imported ? "仅在本机试算，不生成稽核记录。" : "请先导入工作簿，再从指标管理继续审核并试算。";
+    sample.textContent = imported ? "仅在本机试算，不生成稽核记录。" : "请先导入工作簿，再从指标字典继续审核并试算。";
     message.textContent = result.operation + " · 草稿自生成起保留 30 分钟，尚未写入配置。";
     review.hidden = false;
     review.scrollIntoView({block:"nearest"});
@@ -2068,11 +2108,16 @@ api("/api/config").then(async (config) => {
     finally { if (id === draft?.id) preview.disabled = false; }
   };
   function description(item) {
-    const fields = item.rule_fields?.map(key => fieldsLabel(key)).join("、");
-    return "<p>" + esc(item.description || fields || "未填写计算规则描述") + "</p>" +
+    const rule = item.review ? Object.values(item.review).join(" · ") : item.formula;
+    const missing = item.template === "repurchase_rate" && imported && !imported.layout["03"]?.fields.user_id;
+    const rows = [["定义",item.description],["计算口径",rule],["粒度",item.grain],["单位",item.unit],
+      ["精度",item.precision == null ? "" : "原值小数 "+item.precision+" 位"],["数据来源",item.sources?.join("；")],
+      ["负责人",item.owner || "未指定"],["更新频率",item.frequency || "随导入重算"],
+      ["版本",item.revision ? "v"+item.revision : "待审核"]];
+    return (missing ? '<p class="issue">缺字段不可算 · 当前订单主表未映射用户 ID。</p>' : "") +
+      '<dl class="metric-dictionary">'+rows.map(([k,v])=>"<dt>"+k+"</dt><dd>"+esc(v || "未提供")+"</dd>").join("")+"</dl>"+
       (item.sql ? "<pre>" + esc(item.sql) + "</pre>" : item.builtin ? "<small>内置指标只读。实际 SQL 随确认计算规则生成，可在稽核报告中查看。</small>" : "");
   }
-  function fieldsLabel(key) { return fields[key]?.label || key; }
   function renderCatalog() {
     const filter = $("#catalog-filter").value, search = $("#catalog-search").value.trim().toLowerCase();
     const action = (type, text, revision="") => '<button type="button" data-action="' + type +
@@ -2082,10 +2127,10 @@ api("/api/config").then(async (config) => {
       const pending = item.status === "draft", disabled = item.status === "disabled";
       const history = [...(item.history || [])].reverse();
       const controls = item.builtin ? "" : pending ?
-        (item.id ? action("resume","继续审核") + action("discard","丢弃草稿") : action("redraft","重新起草")) :
+        (item.id ? action("resume","继续审核") + action("discard","丢弃草稿") : action("redraft",item.template ? "确认口径并审核" : "重新起草")) :
         action("edit","修订计算规则") + action("toggle",disabled ? "重新启用" : "停用");
       return '<details data-entry="' + i + '"><summary><strong>' + esc(item.label || item.key) + '</strong><small>' +
-        esc([item.builtin ? "内置" : item.operation || "自定义",item.grain,item.column,pending ? "" : "v"+item.revision]
+        esc([item.builtin ? "内置" : item.operation || (item.template ? "本地模板" : "自定义"),item.grain,item.column,pending ? "" : "v"+item.revision]
           .filter(Boolean).join(" · ")) + '</small><span class="badge ' + (pending ? "notice" : disabled ? "warn" : "ok") + '">' +
         (pending ? "待审核" : disabled ? "已停用" : "已启用") + "</span></summary>" + description(item) +
         '<div class="catalog-actions">' + controls + '</div>' +
@@ -2100,7 +2145,8 @@ api("/api/config").then(async (config) => {
     status.textContent = "正在读取本地指标…";
     try {
       const data = await api("/api/metrics");
-      entries = [...data.drafts, ...data.metrics];
+      entries = [...data.drafts, ...data.metrics.filter(m=>!m.template || m.status!=="draft" ||
+        !data.drafts.some(d=>d.template===m.template))];
       renderCatalog();
       status.textContent = note || "共 " + entries.length + " 项 · 展开查看计算规则与版本，草稿仅在本次服务中保留 30 分钟。";
     } catch (error) { status.textContent = error.message; }
@@ -2144,7 +2190,7 @@ api("/api/config").then(async (config) => {
     message.textContent = "正在起草并检查 SQL…";
     try {
       const result = await api("/api/metrics/draft", {...Object.fromEntries(new FormData(form)), ...editing,
-        ...(cloudConfig ? {cloud: cloudConfig} : {})});
+        ...(template ? {template,source_rule:{deduplicate:true,...ruleValues(local)}} : cloudConfig ? {cloud: cloudConfig} : {})});
       if (request !== version) return;
       showDraft(result);
     } catch (error) {
@@ -2212,11 +2258,32 @@ function highlight(hash) {
     else link.removeAttribute("aria-current");
   }
 }
-for (const link of document.querySelectorAll("nav a")) link.onclick = event => {
+const guide = $("#guide-dialog");
+function openGuide() {
+  $("#guide-dashboard").hidden = !report;
+  guide.showModal();
+  guide.querySelector(".guide-body").scrollTop = 0;
+}
+$("#guide-open").onclick = openGuide;
+$("#guide-demo").onclick = () => {
+  guide.close();
+  $("#try-demo").click();
+};
+$("#guide-dashboard").onclick = () => {
+  guide.close();
+  $('nav a[href="#metric-dashboard"]').click();
+};
+for (const link of document.querySelectorAll('nav a[href^="#"]')) link.onclick = event => {
   event.preventDefault();
-  const showing = link.hash === "#results";
-  workspaceState(showing);
-  $(link.hash).scrollIntoView({block:"start"});
+  const dashboard = link.hash === "#metric-dashboard";
+  if (dashboard && !report) return openGuide();
+  workspaceState(dashboard || link.hash === "#results");
+  const target = $(link.hash);
+  if (dashboard) {
+    target.open = true;
+    highlight(link.hash);
+  }
+  target.scrollIntoView({block:"start"});
 };
 function workspaceState(showing) {
   $("#results").hidden = !showing;

@@ -8,10 +8,13 @@ from zipfile import ZipFile, ZIP_DEFLATED
 ROOT = Path(__file__).resolve().parent
 FILES = """agent_adapters agent_review audit audit_summary baseline_mapping baselines cloud_profiles
 cloud_workbook contributions datasets definition_checks diagnostics evidence excel_export history_store
-metric_drafts metric_registry model model_numbers operations report_md run_comparison server source_manifest standards
+metric_drafts metric_registry model model_numbers operations report_md reproduction run_comparison server source_manifest standards
 workbook_layout workbook_profile workbook_reader self_test""".split()
 ASSETS = ["web/app.js", "web/report.js", "web/style.css", "web/index.html", "启动看板.cmd", "登录稽核 Codex.cmd",
-          "README.md", "metrics.json", "requirements.txt"]
+          "web/dashboard.js", "web/vendor/echarts-6.1.0.min.js", "web/vendor/echarts-LICENSE.txt",
+          "web/vendor/echarts-NOTICE.txt", "web/vendor/echarts-LICENSE-d3.txt",
+          "docs/images/dashboard.png", "docs/images/report.png",
+          "README.md", "LICENSE", "metrics.json", "requirements.txt"]
 ARCHIVES = {
     "python-3.14.11-embed-amd64.zip": "52b9775fe08eb7344068fb2ea161482cd78fdccbbe921603271cd60aaaec5964",
     "wheels/openpyxl-3.1.5-py2.py3-none-any.whl": "5282c12b107bffeef825f4617dc029afaf41d0ea60823bbb665ef3079dc79de2",
@@ -21,9 +24,13 @@ ARCHIVES = {
 
 
 def build(inputs, destination):
+    for name in ASSETS:
+        path = ROOT / name
+        if not path.is_file() or not path.stat().st_size:
+            raise ValueError(f"便携包文件缺失或为空，已停止构建：{name}")
     # Local approvals may contain private SQL. Require the reviewed stock configuration.
     config = (ROOT / "metrics.json").read_bytes()
-    if sha256(config.replace(b"\r\n", b"\n")).hexdigest() != "17d140ecbb370ddf678ba1f5031e8d5e0cc5869ceab94313c09ec48f3c804542":
+    if sha256(config.replace(b"\r\n", b"\n")).hexdigest() != "d765c3a249eee8d2558a375f62459e7274642cf0587718d71ed6bd5db6850dee":
         raise ValueError("当前指标配置与发行模板不同，禁止携带个人口径打包。请使用干净源码。")
     destination.mkdir(parents=True, exist_ok=True)
     target = destination / "MetricAudit-Windows-x64.zip"

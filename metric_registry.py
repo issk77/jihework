@@ -28,6 +28,8 @@ if (not isinstance(PARSING["date_formats"], list)
         or any(type(PARSING[k]) is not bool for k in ("european_decimal", "accounting_negative"))):
     raise ValueError("请检查 metrics.json 中的日期格式、货币符号、单位倍数和解析开关。")
 BUILTINS = frozenset({"gmv", "orders", "conversion", "units"})
+TEMPLATES = {key: {**spec, "template": key, "grain": "月份", "status": "draft"}
+             for key, spec in REGISTRY.get("templates", {}).items()}
 
 
 def active(metrics):

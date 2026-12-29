@@ -161,9 +161,9 @@ def format_risk(risks, role, item, index, field, value, is_date=False):
         risks.setdefault(role, {})[field] = {**cell_info(item, index, field, value, "格式有歧义"), "option": key}
 
 
-def report_data(book, role, item, risks=None, digest=None):
+def report_data(book, role, item, risks=None, digest=None, prior=(0, 0)):
     rows, problems = [], []
-    for index, values in layout.mapped_rows(book[item["sheet"]], item, digest):
+    for index, values in layout.mapped_rows(book[item["sheet"]], item, digest, prior):
         key = values.get(REPORTS[role][0])
         if str(key).strip().casefold() in {"合计", "总计", "小计", "total", "grand total"}:
             continue
@@ -217,6 +217,7 @@ def read_input(paths, mapping, reader):
         catalog = layout.available_sheets(book)
         resolved = layout.resolve(catalog, ROLE_FIELDS, mapping, lambda sheet, row: layout.peek_header(book, sheet, row))
         preview = {item["name"]: item["headers"] for item in catalog}
+        total_rows = total_cells = 0
         for role, item in layout.parts(resolved):
             operations.stage("读取数据 · " + item["sheet"])
             digest = sha256() if item.get("shards") else None
@@ -228,20 +229,23 @@ def read_input(paths, mapping, reader):
             if annotations := layout.mapped_units(headers, item):
                 units[role] = annotations
             sheet = book[item["sheet"]]
+            read_item = item
+            prior = total_rows, total_cells
             if role in REPORTS:
-                report = report_data(book, role, item, formats, digest)
+                report = report_data(book, role, item, formats, digest, prior)
                 rows = report["rows"]
             else:
-                read_item = item
                 if role in ("03", "04", "05", "06"):
                     optional = list(profile.DIMENSIONS) if role != "06" else []
                     extra = layout.columns_for(headers, [*optional, *(["单价"] if role == "04" else [])])
                     extra = {k: v for k, v in extra.items() if k not in item["fields"] and v not in item["fields"].values()}
+                    if role == "03" and "user_id" in item["fields"]:
+                        extra["客户"] = item["fields"]["user_id"]
                     if extra:
                         read_item = {**item, "fields": {**item["fields"], **extra}}
                         if annotations := layout.mapped_units(headers, read_item):
                             units[role] = annotations
-                rows = layout.mapped_rows(sheet, read_item, digest)
+                rows = layout.mapped_rows(sheet, read_item, digest, prior)
             path = book.sheet_paths[sheet.title]
             if digest is not None:
                 token = (role, digest.digest())
@@ -251,6 +255,8 @@ def read_input(paths, mapping, reader):
                                                      "coverage": "重复分片，未计入", "dates": "—"})
                     continue
                 seen[token] = sheet.title
+            total_rows += len(rows)
+            total_cells += len(rows) * len(read_item["fields"])
             sheets.append({"name": sheet.title, "rows": len(rows), "role": layout.LABELS[role]})
             if role in SOURCES:
                 table, columns = SOURCES[role]
@@ -395,6 +401,12 @@ def time_context(data):
 
 
 def unit_info(book, metric):
+    if metric == "aov":
+        info = unit_info(book, "gmv")
+        reported = book.get("units", {}).get("07", {}).get(DEFINITIONS[metric]["column"])
+        if reported and reported != info["unit"]:
+            info["unit_conflict"] = True
+        return info
     spec = DEFINITIONS[metric]
     units = book.get("units", {})
     reported = units.get(spec["report"], {}).get(spec["column"])
@@ -421,6 +433,8 @@ def unit_warning(book, metric, rule):
     info = unit_info(book, metric)
     if info["unit_conflict"]:
         return "明细、报表或文档单位冲突，请核对单位。工作台不做换算。"
+    if metric == "aov":
+        return unit_warning(book, "gmv", DEFINITIONS[metric]["source_rule"])
     if metric == "gmv":
         if book.get("currencies"):
             columns = list(SOURCES["03"][1])
@@ -830,6 +844,13 @@ SELECT COALESCE({category}, '未映射品类') AS bucket, {entity}SUM(i.数量) 
 FROM items i JOIN eligible o ON o.order_id = i.order_id
 {product_join}
 GROUP BY bucket{grouping}"""
+    amount = gmv_amount(rule, policy)
+    if lineage:
+        return cte + f"\nSELECT month, o.source_row, NULL, {amount} FROM eligible o"
+    return cte + f"\nSELECT month AS bucket, {entity}SUM({amount}) AS value FROM eligible o GROUP BY month{grouping}"
+
+
+def gmv_amount(rule, policy=None):
     amount = "商品金额" + (" - 优惠金额" if rule["deduct_discount"] else "")
     if policy:
         amount += f" - COALESCE((SELECT SUM(i.行金额) FROM items i WHERE i.order_id=o.order_id AND {excluded_sql(policy)}), 0)"
@@ -838,9 +859,7 @@ GROUP BY bucket{grouping}"""
     if rule["refund_cutoff"] != "none":
         cutoff = " AND date(r.退款时间) < date(o.month || '-01', '+1 month')" if rule["refund_cutoff"] == "month_end" else ""
         amount += f" - COALESCE((SELECT SUM(r.退款金额) FROM refunds r WHERE r.order_id = o.order_id{cutoff}), 0)"
-    if lineage:
-        return cte + f"\nSELECT month, o.source_row, NULL, {amount} FROM eligible o"
-    return cte + f"\nSELECT month AS bucket, {entity}SUM({amount}) AS value FROM eligible o GROUP BY month{grouping}"
+    return amount
 
 
 def make_db(workbook):
@@ -952,7 +971,7 @@ def metric_snapshot(key, result, thresholds, book, rule):
     sql = result.get("sql") or spec.get("sql")
     definition = {name: spec[name] for name in (
         "label", "grain", "column", "precision", "excel_format", "next_check", "evidence_hint",
-        "description", "review", "rule_fields", "report"
+        "description", "review", "rule_fields", "report", "owner", "frequency", "required", "formula", "template", "source_rule"
     ) if name in spec}
     definition.update(
         key=key, **unit_info(book, key), revision=spec.get("revision", 1),
@@ -1168,7 +1187,8 @@ def row_issues(workbook, rules, mode):
         specs = required_fields(workbook, metric, rule)
         used.update(specs)
         known.update(v.casefold() for v in rule.get("states", []))
-        for role, issue in source_issues(workbook, specs, rule, item_notes):
+        source_rule = DEFINITIONS[metric].get("source_rule", rule)
+        for role, issue in source_issues(workbook, specs, source_rule, item_notes):
             add(role, issue, "提示" if issue["problem"] in ITEM_NOTES else "阻断", metric)
         if mode in {"excel", "custom_base"}:
             spec = DEFINITIONS[metric]
@@ -1257,7 +1277,8 @@ def data_risks(db, workbook):
             SELECT order_id,
                 MAX(substr(下单时间,1,7) IN (SELECT month FROM audit_periods)) AS 下单月命中,
                 MAX(substr(支付时间,1,7) IN (SELECT month FROM audit_periods)) AS 支付月命中
-            FROM (SELECT DISTINCT * FROM orders) GROUP BY order_id HAVING COUNT(*) > 1)"""),
+            FROM (SELECT DISTINCT order_id, 下单时间, 支付时间, 订单状态, 商品金额, 优惠金额, 运费 FROM orders)
+            GROUP BY order_id HAVING COUNT(*) > 1)"""),
         ("商品 ID 重复", "SELECT COUNT(*) FROM (SELECT product_id FROM products GROUP BY product_id HAVING COUNT(*) > 1)"),
         ("明细未找到标准品类", """SELECT COUNT(*) FROM items i WHERE NOT EXISTS (
             SELECT 1 FROM products p WHERE p.product_id = i.product_id AND p.品类 IS NOT NULL)"""),
@@ -1397,6 +1418,11 @@ def preflight(path, mapping=None, *, confirmed=False):
 
 
 def source_requirements(workbook, metric, rule, *, check_values=True):
+    if metric == "repurchase_rate":
+        if not fields_present(workbook, "03", ["user_id"]):
+            return "缺字段不可算：订单主表缺少用户 ID（user_id）。"
+        if workbook["quality"]["checks"].get("同一订单多客户", {}).get("count"):
+            return "同一订单关联多个用户 ID，无法确认复购用户。"
     specs = required_fields(workbook, metric, rule)
     time_role = DEFAULTS["time_field"]["role"]
     alternatives = "或".join(FIELDS["time_field"]["options"])
@@ -1414,6 +1440,23 @@ def source_requirements(workbook, metric, rule, *, check_values=True):
     if not workbook["months"]:
         return "没有识别到有效的报表月份或明细日期。"
     return source_value_problem(workbook, specs, rule) if check_values and rule is not None else None
+
+
+def aov_requirements(workbook, rules):
+    if "gmv" in workbook.get("item_policy", {}):
+        return "本次 GMV 排除了明细，无法沿用客单价的已审批基准。"
+    basis = DEFINITIONS["aov"]["source_rule"]
+    for parent in ("gmv", "orders"):
+        if parent not in rules:
+            continue
+        try:
+            validate_rules(parent, rules[parent])
+        except ValueError:
+            return "请先核对 GMV 和有效订单数的计算规则。"
+        for key, value in rules[parent].items():
+            same = set(value) == set(basis[key]) if key == "states" else value == basis[key]
+            if not same:
+                return "客单价的已审批规则与本次 GMV 或有效订单数不同，请核对并修订。"
 
 
 def report_requirements(workbook, metric):
@@ -1753,11 +1796,28 @@ def provenance_lines(run):
             yield "基线映射", f'{item["sheet"]} · 表头第 {item["header"]} 行 · {fields}'
 
 
+def check_run_memory(workbook):
+    # 缓存命中和直接调用也要在生成行级问题、复制数据或建库前检查。
+    rows = cells = 0
+    for role, (table, columns) in SOURCES.items():
+        count = len(workbook["sources"].get(table, ()))
+        raw = workbook.get("raw_rows", {}).get(role, {})
+        width = len(next(iter(raw.values()), columns))
+        rows += count
+        cells += count * width
+    for report in workbook["reports"].values():
+        count = len(report["rows"])
+        rows += count
+        cells += count * len(report["columns"])
+    layout.check_memory(rows, cells)
+
+
 def run_audit(workbook, rules, mode, sql_generator=None, reference=None, *, top_n=20, report_sql=None, isolate=None, business_values=None, preview=False, baseline_query=None, allow_missing_report=False):
     if mode not in {"excel", "source", "custom_base"} or rules.keys() - METRICS.keys():
         raise ValueError("校验模式或指标有误。")
     if not rules:
         raise ValueError("至少确认一项口径后才可执行。")
+    check_run_memory(workbook)
     if report_sql is None:
         report_sql = {}
     if (not isinstance(report_sql, dict) or report_sql.keys() - rules.keys() or (report_sql and mode != "excel")
@@ -1800,6 +1860,8 @@ def run_audit(workbook, rules, mode, sql_generator=None, reference=None, *, top_
             problem = next((i for i in issues if i["severity"] == "阻断" and metric in i["metrics"] and not i["isolated"]
                             and (i["role"] in SOURCES or i["field"] == DEFINITIONS[metric]["grain"])), None)
             blocked = issue_message(problem) if problem else source_requirements(workbook, metric, rule, check_values=False)
+            if metric == "aov":
+                blocked = blocked or aov_requirements(workbook, rules)
             report_missing = report_requirements(workbook, metric) if mode in {"excel", "custom_base"} else None
             if report_missing and not (baseline_query or allow_missing_report or standard):
                 blocked = blocked or report_missing
@@ -1826,7 +1888,7 @@ def run_audit(workbook, rules, mode, sql_generator=None, reference=None, *, top_
                 if len(amounts - {None, ""}) > 1:
                     results[metric] = {"evidence": proof, "blocked": "商品金额与行金额的单位不一致，无法扣除明细。"}
                     continue
-            sql = compile_query(metric, rule, workbook["months"], policy=policy)
+            compiled_sql = sql = compile_query(metric, rule, workbook["months"], policy=policy)
             checks = {}
             expected = None
             detail_trials, trials = {}, []
@@ -1879,11 +1941,15 @@ def run_audit(workbook, rules, mode, sql_generator=None, reference=None, *, top_
                 aliases = category_alias_evidence(db, rows) if metric == "units" and rule["category_source"] == "products" else None
             except (sqlite3.Error, ValueError) as error:
                 results[metric] = {"evidence": proof, "blocked": f"查询或对账失败：{error}", "sql": sql}
+                if sql != compiled_sql:
+                    results[metric]["compiled_sql"] = compiled_sql
                 continue
             results[metric] = {
                 "evidence": proof, "sql": sql, "rows": rows, "trials": trials, "hypotheses": hypotheses, "aliases": aliases,
                 "sql_checks": checks,
             }
+            if sql != compiled_sql:
+                results[metric]["compiled_sql"] = compiled_sql
             for row in rows:
                 if standard:
                     continue

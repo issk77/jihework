@@ -11,7 +11,8 @@
         "订单状态": "TEXT",
         "商品金额": "REAL",
         "优惠金额": "REAL",
-        "运费": "REAL"
+        "运费": "REAL",
+        "user_id": "TEXT"
       }
     },
     "04": {
@@ -65,10 +66,32 @@
     "all_sessions": {"label": "分母包含所有会话", "type": "boolean", "must_be": true, "options": {"true": "是", "false": "否"}},
     "category_source": {"label": "品类来源", "type": "string", "options": {"products": "标准商品表", "items": "订单明细表"}}
   },
+  "templates": {
+    "aov": {
+      "label": "客单价", "column": "客单价", "unit": "元", "precision": 2,
+      "description": "每笔有效订单的平均成交金额。",
+      "formula": "同月 GMV ÷ 有效订单数，两项使用相同的归月、状态和去重规则。",
+      "required": {"03": ["order_id", "订单状态", "商品金额"]}
+    },
+    "refund_rate": {
+      "label": "退款率", "column": "退款率", "unit": "%", "precision": 6,
+      "description": "有效订单中发生退款的订单占比。",
+      "formula": "截至订单所属月末有正额退款的有效订单数 ÷ 当月有效订单数，每单只计一次。",
+      "required": {"03": ["order_id", "订单状态"], "05": ["order_id", "退款时间", "退款金额"]}
+    },
+    "repurchase_rate": {
+      "label": "复购率", "column": "复购率", "unit": "%", "precision": 6,
+      "description": "当月购买用户中多次下单的用户占比。",
+      "formula": "当月有至少两笔不同有效订单的用户数 ÷ 当月购买用户数，按用户 ID 去重。",
+      "required": {"03": ["order_id", "订单状态", "user_id"]}
+    }
+  },
   "metrics": {
     "gmv": {
       "unit": "元",
       "label": "月度 GMV",
+      "description": "按月汇总有效订单的成交金额。",
+      "formula": "汇总商品金额，按确认规则扣除优惠、退款或计入运费。",
       "document": "GMV",
       "related": ["月份归属"],
       "report": "07",
@@ -97,6 +120,8 @@
     "orders": {
       "unit": "单",
       "label": "有效订单数",
+      "description": "每月符合状态要求的订单数。",
+      "formula": "按确认的时间字段归月，筛选有效状态，按确认规则统计订单号。",
       "document": "有效订单数",
       "related": ["月份归属"],
       "report": "07",
@@ -118,6 +143,8 @@
     "conversion": {
       "unit": "%",
       "label": "下单转化率",
+      "description": "当月成功下单的会话占比。",
+      "formula": "成功会话数 ÷ 全部会话数，按确认规则处理会话 ID 去重。",
       "document": "下单转化率",
       "related": [],
       "report": "07",
@@ -136,6 +163,8 @@
     "units": {
       "unit": "件",
       "label": "品类销量",
+      "description": "所选期间各品类的成交件数。",
+      "formula": "关联有效订单，按确认的品类来源汇总明细数量。",
       "document": "销量",
       "related": ["有效订单数", "月份归属", "品类"],
       "report": "08",

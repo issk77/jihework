@@ -20,6 +20,7 @@ ALIASES = {
     "门店": ("店铺", "门店名称", "store", "shop", "store_name"),
     "国家": ("国家地区", "国家/地区", "country", "country_code", "收货国家"),
     "客户": ("客户编号", "客户ID", "用户ID", "customer_id", "customer", "user_id"),
+    "user_id": ("用户ID", "客户ID", "客户编号", "用户编号", "customer_id"),
     "币种": ("货币", "货币代码", "currency", "currency_code", "金额币种"),
     "金额单位": ("货币单位", "单位", "amount_unit"),
     "product_id": ("商品ID", "商品编号", "SKU", "SKU ID", "item_id"),
@@ -279,12 +280,26 @@ def peek_header(book, sheet, row):
     return [None if cell is None else str(cell) for cell in cells]
 
 
-def mapped_rows(sheet, item, digest=None):
+# 粗估同时保留的原始行、解析值、索引和 SQLite 工作空间，按数据集累计。
+MIB = 1 << 20
+MEMORY_LIMIT = 2048 * MIB
+
+
+def check_memory(rows, cells):
+    estimate = 64 * MIB + 1024 * rows + 128 * cells
+    if estimate > MEMORY_LIMIT:
+        raise ValueError(f"数据量过大，已停止处理。累计 {rows:,} 行、{cells:,} 个映射单元格，"
+                         f"预计需要 {(estimate + MIB - 1) // MIB:,} MiB 内存，超过 {MEMORY_LIMIT // MIB:,} MiB 上限。"
+                         "请按月份拆分明细和对应报表，分批导入。仅在页面缩小期间不会减少读入量。")
+
+
+def mapped_rows(sheet, item, digest=None, prior=(0, 0)):
     sheet.reset_dimensions()
     columns = item["fields"]
     if not columns:
         return []
     rows = []
+    prior_rows, prior_cells = prior
     for number, row in enumerate(sheet.iter_rows(min_row=item["header"] + 1, max_col=max(columns.values()) if digest is None else None,
                                                   values_only=True), item["header"] + 1):
         if number % 4096 == 0:
@@ -298,6 +313,9 @@ def mapped_rows(sheet, item, digest=None):
         values = {field: row[index - 1] if index <= len(row) else None for field, index in columns.items()}
         if any(value is not None and value != "" for value in values.values()):
             rows.append((number, values))
+            if len(rows) % 4096 == 0:
+                check_memory(prior_rows + len(rows), prior_cells + len(rows) * len(columns))
+    check_memory(prior_rows + len(rows), prior_cells + len(rows) * len(columns))
     return rows
 
 

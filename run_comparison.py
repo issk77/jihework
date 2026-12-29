@@ -1,12 +1,14 @@
 """Historical comparisons and retest overlays, separate from HTTP and persistence."""
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
+from statistics import mean, pstdev
 
 import audit
 import audit_summary
 import baselines
 import evidence
 import diagnostics
+import history_store
 
 
 def comparison_cell(key, spec, row, reference, reason, first):
@@ -246,6 +248,88 @@ def historical_baseline(db, current, mode):
     current["baseline"] = ids[0] if ids else None
     current["uncompared_groups"] = {key: sorted(values) for key, values in pending.items() if values}
     return {"metrics": previous}
+
+
+MONTHLY_METHOD = (
+    "按月度重算值计算，优先用本次数据，缺少的月份查找同文件路径、同模式且计算规则和映射一致的历史记录。"
+    "环比与上月、同比与去年同月相比，变化率为（本期－基期）÷ 基期。基期为零不可比，同比须有连续 12 个月的前期数据。"
+    "以此前连续 6 个月的均值 ± 3 倍总体标准差（3σ）为参考区间，不含本月，不补零。"
+    "窗口内数值完全相同时，任何变化都会越界。短窗口未校正季节性，波动仅作提示，不改变稽核判定。"
+)
+
+
+def month_index(bucket):
+    year, month = map(int, bucket.split("-"))
+    return year * 12 + month
+
+
+def monthly_value(row, precision):
+    if row.get("status") not in ("通过", "数值偏差") or row.get("expected") is None:
+        return None
+    try:
+        number = Decimal(str(row["expected"]))
+        if number.is_finite():
+            return audit_summary.round_display(number, precision)
+    except InvalidOperation:
+        return None
+
+
+def monthly_change(value, previous):
+    if value is None:
+        return {"mom": "不可比", "yoy": "不可比", "signal": "本月不可算"}
+
+    def growth(base):
+        if base is None:
+            return "不可比"
+        if base == 0:
+            return "不可比（基期为零）"
+        return f"{(value-base)/base:+.2%}"
+
+    result = {"mom": growth(previous[0]), "yoy": growth(previous[11]) if None not in previous else "不可比",
+              "signal": "历史不足"}
+    window = previous[:6]
+    if None not in window:
+        center, margin = mean(window), 3 * pstdev(window)
+        result["signal"] = "高于上限" if value > center + margin else "低于下限" if value < center - margin else "区间内"
+        if result["signal"] != "区间内":
+            result["level"] = "提示"
+    return result
+
+
+def monthly_comparison(db, run):
+    specs = {k: s for k, s in baselines.definitions(run).items() if s.get("grain") == "月份"}
+    series, targets, pending = {}, {}, {}
+    for key, spec in specs.items():
+        targets[key] = {r["bucket"]: month_index(r["bucket"]) for r in run["metrics"][key].get("rows", [])
+                        if audit.valid_month(r["bucket"])}
+        values = series[key] = {}
+        for row in run["metrics"][key].get("rows", []):
+            if row["bucket"] in targets[key]:
+                values[targets[key][row["bucket"]]] = monthly_value(row, spec["precision"])
+        # A missing/blocked current observation must never be replaced by an older one.
+        pending[key] = {m-i for m, v in values.items() if v is not None for i in range(1, 13)} - values.keys()
+    for _, prior in history_store.prior_workbooks(db, run):
+        if not any(pending.values()):
+            break
+        if prior.get("isolation", {}).get("conditions") != run.get("isolation", {}).get("conditions"):
+            continue
+        for key, months in pending.items():
+            if not months or key not in prior.get("rules", {}) or baselines.mismatch(prior, run, key, history=True):
+                continue
+            for row in prior["metrics"][key].get("rows", []):
+                if not audit.valid_month(row["bucket"]):
+                    continue
+                month = month_index(row["bucket"])
+                if month in months:
+                    series[key][month] = monthly_value(row, specs[key]["precision"])
+                    months.remove(month)
+    output = {}
+    for key, buckets in targets.items():
+        values = series[key]
+        if buckets:
+            output[key] = {bucket: monthly_change(values[m], [values.get(m-i) for i in range(1, 13)])
+                           for bucket, m in buckets.items()}
+    return {"method": MONTHLY_METHOD, "metrics": output}
 
 
 def comparable_value(metric, value):

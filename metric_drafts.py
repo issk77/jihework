@@ -14,8 +14,9 @@ from time import monotonic
 
 import audit
 import model
-from metric_registry import active
-from workbook_layout import ALIASES, header_key
+from metric_registry import active, TEMPLATES
+from model_numbers import metric_unit
+from workbook_layout import ALIASES, LABELS, header_key
 
 FIELDS = {"time": "时间字段", "states": "状态与过滤条件", "dedup": "去重",
           "deductions": "扣减项", "formula": "计算公式与单位"}
@@ -115,7 +116,64 @@ def inspect_sql(spec):
             for role, (table, columns) in audit.SOURCES.items() if table in reads}
 
 
+def template_draft(payload):
+    name = payload["template"]
+    if not isinstance(name, str) or name not in TEMPLATES:
+        raise ValueError("请选择本地指标模板。")
+    spec = TEMPLATES[name].copy()
+    key, version = payload.get("key"), payload.get("version")
+    if key is not None:
+        if custom(key, version).get("template") != name:
+            raise ValueError("指标模板不一致。")
+    elif name in audit.REGISTRY["metrics"]:
+        raise ValueError("该模板已启用，请通过修订计算规则更新。")
+    check_names(spec, {k: v for k, v in audit.REGISTRY["metrics"].items() if k != key})
+    rule = payload.get("source_rule")
+    audit.validate_rules("gmv" if name == "aov" else "orders", rule)
+    if not rule["deduplicate"] and name != "aov":
+        raise ValueError("退款率和复购率须按订单号去重。")
+    time = rule["time_field"]
+    states = ", ".join(map(audit.quote, rule["states"]))
+    columns = ["p.month", "o.order_id"]
+    distinct = "DISTINCT " if rule["deduplicate"] else ""
+    deductions = "不涉及金额扣减"
+    if name == "aov":
+        columns.append("o.商品金额")
+        if rule["deduct_discount"]:
+            columns.append("o.优惠金额")
+        if rule["include_shipping"]:
+            columns.append("o.运费")
+        deductions = "、".join(audit.FIELDS[k]["label"] + " " + audit.FIELDS[k]["options"][str(rule[k]).lower()]
+                              for k in ("deduct_discount", "include_shipping", "refund_cutoff"))
+        formula = f"SUM({audit.gmv_amount(rule)}) * 1.0 / NULLIF(COUNT(*),0)"
+    elif name == "refund_rate":
+        deductions = "仅计正额退款，截止订单归属月份的月末，不计后续月份退款。"
+        formula = ("1.0 * SUM(CASE WHEN EXISTS (SELECT 1 FROM refunds r WHERE r.order_id=o.order_id "
+                   "AND r.退款金额>0 AND date(r.退款时间)<date(o.month || '-01','+1 month')) "
+                   "THEN 1 ELSE 0 END) / NULLIF(COUNT(*),0)")
+    else:
+        columns.append("o.user_id")
+        formula = "1.0 * SUM(CASE WHEN n>=2 THEN 1 ELSE 0 END) / NULLIF(COUNT(*),0)"
+    sql = (f"WITH eligible AS (SELECT {distinct}{', '.join(columns)} FROM {PERIODS[time]} "
+           f"WHERE o.订单状态 IN ({states}))")
+    source = "eligible o"
+    if name == "repurchase_rate":
+        source = "(SELECT month,user_id,COUNT(*) AS n FROM eligible GROUP BY month,user_id) o"
+    spec.update(sql=f"{sql}\nSELECT o.month AS bucket, {formula} AS value FROM {source} GROUP BY bucket",
+                source_rule=rule, review={"time": time, "states": "、".join(rule["states"]),
+                    "dedup": "按订单号去重" if distinct else "按订单行计数", "deductions": deductions,
+                    "formula": spec["formula"] + " 单位 " + spec["unit"]})
+    spec["required"] = inspect_sql(spec)
+    return prepare({**spec, **metadata(payload)}, key, version, "修订" if key else "新增")
+
+
+def metadata(payload):
+    return {field: clean(payload[field], 60) for field in ("owner", "frequency") if payload.get(field)}
+
+
 def draft(payload, cloud=None):
+    if "template" in payload:
+        return template_draft(payload)
     grain = payload.get("grain")
     if grain not in ("月份", "品类"):
         raise ValueError("粒度请选择月份或品类。")
@@ -123,7 +181,8 @@ def draft(payload, cloud=None):
             "grain": grain, "column": clean(payload.get("column"), 80)}
     key, version = payload.get("key"), payload.get("version")
     if key is not None:
-        custom(key, version)
+        if custom(key, version).get("template"):
+            raise ValueError("请从原模板修订指标。")
     check_names(spec, {k: v for k, v in audit.REGISTRY["metrics"].items() if k != key})
     if not cloud and not model.configured():
         raise ValueError("请先在云端模型设置中配置模型，再起草指标。")
@@ -147,7 +206,7 @@ def draft(payload, cloud=None):
         raise ValueError(f"指标起草失败，未写入配置。{exc}") from exc
     except Exception as exc:
         raise ValueError("指标起草失败，未写入配置。请检查模型连接和响应格式。") from exc
-    return prepare(spec, key, version, "修订" if key else "新增")
+    return prepare({**spec, **metadata(payload)}, key, version, "修订" if key else "新增")
 
 
 def custom(key, version):
@@ -163,15 +222,31 @@ def custom(key, version):
 
 def catalog():
     metrics = []
-    for key, spec in audit.REGISTRY["metrics"].items():
+    for key, spec in (TEMPLATES | audit.REGISTRY["metrics"]).items():
         builtin = key in audit.BUILTINS
         historic = audit.REGISTRY.get("metric_history", {}).get(key, [])
         metrics.append({**spec, "key": key, "builtin": builtin, "status": spec.get("status", "approved"),
-                        "revision": spec.get("revision", 1), "version": audit.fingerprint(spec),
+                        "revision": spec.get("revision", 1) if spec.get("status") != "draft" else None,
+                        "version": audit.fingerprint(spec),
                         "history": historic})
     with _mutex:
         drafts = [info for expires, info in _pending.values() if expires > monotonic()]
-    return {"metrics": metrics, "drafts": drafts}
+    return {"metrics": [dictionary_item(item) for item in metrics],
+            "drafts": [dictionary_item(item) for item in drafts]}
+
+
+def dictionary_item(item):
+    required = {k: list(v) for k, v in item.get("required", {}).items()}
+    for choices in item.get("conditional_required", {}).values():
+        for roles in choices.values():
+            for role, fields in roles.items():
+                required.setdefault(role, []).extend(fields)
+    if "time_field" in item.get("rule_fields", []):
+        required["03"].append("下单时间或支付时间")
+    sources = [LABELS[role] + " · " + "、".join(dict.fromkeys(fields)) for role, fields in required.items()]
+    return {**item, "sources": sources, "unit": metric_unit(item.get("key"), item),
+            "precision": item.get("precision", 6),
+            "history": [dictionary_item(v) for v in item.get("history", [])]}
 
 
 def prepare(spec, key=None, version=None, operation="新增"):
@@ -211,12 +286,22 @@ def preview(payload, workbook):
             raise ValueError(f"请先映射 {role} 表及字段 {'、'.join(fields)}。")
     if not workbook["months"]:
         raise ValueError("工作簿没有有效稽核期间。")
+    if info.get("source_rule"):
+        if problem := audit.source_value_problem(workbook, info["required"], info["source_rule"]):
+            raise ValueError(problem)
+        if info["template"] == "repurchase_rate" and workbook["quality"]["checks"].get("同一订单多客户", {}).get("count"):
+            raise ValueError("同一订单关联多个用户 ID，无法确认复购用户。")
     try:
         with closing(audit.make_db(workbook)) as db:
             values = audit.query(db, info["sql"], months=workbook["months"] if info["grain"] == "月份" else None)
     except sqlite3.Error as exc:
         raise ValueError(f"试算失败：{exc}") from exc
     return {"count": len(values), "sample": sorted(values.items())[:10]}
+
+
+def draft_fields(item):
+    return {k: item[k] for k in ("label", "column", "grain", "description", "sql", "review", "required",
+            "owner", "frequency", "template", "source_rule", "unit", "precision", "formula") if k in item}
 
 
 def restore(payload):
@@ -227,7 +312,7 @@ def restore(payload):
     prior = next((v for v in history if v.get("revision", 1) == revision), None)
     if type(revision) is not int or not prior:
         raise ValueError("找不到指定的历史版本。")
-    spec = {field: prior[field] for field in ("label", "column", "grain", "description", "sql", "review", "required")}
+    spec = draft_fields(prior)
     if inspect_sql(spec) != spec["required"]:
         raise ValueError("历史 SQL 的源字段已改变，请重新起草。")
     return prepare(spec, key, version, f"恢复 v{revision}")
@@ -235,7 +320,8 @@ def restore(payload):
 
 def approved(spec):
     return {**spec, "status": "approved", "report": "07" if spec["grain"] == "月份" else "08",
-            "document": spec["label"], "related": [], "precision": 6, "excel_format": "#,##0.######",
+            "document": spec["label"], "related": [], "precision": spec.get("precision", 6),
+            "excel_format": "0.0000%" if spec.get("unit") == "%" else "#,##0.00" if spec.get("precision") == 2 else "#,##0.######",
             "rule_fields": [], "candidates": [], "tolerance": {"absolute": 0, "relative": 0},
             "materiality": 0, "next_check": "核对已审核的本地 SQL 与报表口径",
             "evidence_hint": "检查本地基准 SQL 和源表映射"}
@@ -324,11 +410,10 @@ def approve(payload, publish):
         key = info["key"]
         previous = custom(key, info["version"]) if key else None
         if key is None:
-            key = "custom_" + secrets.token_hex(8)
+            key = info.get("template") or "custom_" + secrets.token_hex(8)
             if key in audit.REGISTRY["metrics"]:
                 raise ValueError("指标编号重复，请重试。")
-        definition = approved({field: info[field] for field in
-                               ("label", "column", "grain", "description", "sql", "review", "required")})
+        definition = approved(draft_fields(info))
         if previous:
             for field in ("status", "tolerance", "materiality"):
                 definition[field] = previous[field]

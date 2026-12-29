@@ -6,11 +6,15 @@ from threading import Thread
 from urllib.request import Request, ProxyHandler, build_opener
 
 import openpyxl
-import python_calamine
 import server
+from workbook_reader import load_calamine
 
 
 def main():
+    try:
+        python_calamine = load_calamine()
+    except ImportError as error:
+        raise SystemExit(f"自检失败。{error}") from None
     if (server.ROOT / "runtime").is_dir():
         for module in (server, openpyxl, python_calamine):
             if not Path(module.__file__).resolve().is_relative_to(server.ROOT):

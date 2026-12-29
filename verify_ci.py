@@ -10,6 +10,8 @@ from urllib.parse import quote
 from urllib.request import Request, urlopen
 from pathlib import Path
 import sqlite3
+import subprocess
+import sys
 from tempfile import TemporaryDirectory
 from threading import Thread
 from unittest.mock import patch
@@ -102,6 +104,32 @@ def verify_preflight(base, http, path):
             raise AssertionError("别名丢失未被快照捕获")
 
 
+def verify_replay(base, run, paths):
+    """Only the separate recipient process may open source files or run saved SQL."""
+    payload = {"kind": "html", "run_id": run["id"]}
+    with patch("audit.query", side_effect=AssertionError), patch("audit.load_input", side_effect=AssertionError):
+        info = verify.fetch(base, "/api/export/preview", payload)
+        assert set(info) == {"stamp", "lines"} and "清洗脚本" in "".join(info["lines"])
+        request = Request(base + "/api/export", headers={"Content-Type": "application/json",
+                          "X-Audit-Confirmed": info["stamp"]}, data=audit.encode(payload).encode())
+        with urlopen(request) as response:
+            data = json.load(response)
+        with urlopen(verify.confirmed_export(base, run["id"])) as response:
+            md = response.read().decode()
+    report = data["report"]
+    assert "input_ref" not in report and "replay" not in run
+    script = report["replay"]["script"]
+    assert script in md and str(Path(paths[0]).parent) not in script
+    for q in report["conclusion"]["queries"]:
+        assert q["sql"] in md and q["fingerprint"] == audit.fingerprint(q["sql"]) and q["fingerprint"] in md
+    result = subprocess.run([sys.executable, "-B", "-X", "utf8", "-", *paths], input=script.encode(),
+                            stdout=subprocess.PIPE, check=True)
+    actual = {key: json.loads(values) for key, values in
+              (line.split(" ", 1) for line in result.stdout.decode().splitlines())}
+    assert actual == {k: {r["bucket"]: r["expected"] for r in v["rows"] if r["expected"] is not None}
+                      for k, v in run["metrics"].items() if "rows" in v}
+
+
 def verify_isolation(base, folder):
     path = folder / "issues.xlsx"
     with closing(Workbook()) as book:
@@ -184,6 +212,7 @@ def verify_isolation(base, folder):
     chosen = [freight, cells["A4"]["condition"], cells["D4"]["condition"] + " · D4", cells["B5"]["condition"]]
     run = verify.fetch(base, "/api/run", {**payload, "isolate": chosen})
     assert run["isolation"]["count"] == 210 and run["issues_total"] == 212
+    verify_replay(base, run, [path])
     saved = verify.fetch(base, f'/api/history/{run["id"]}')
     assert run["issues"] == saved["issues"][:200] and len(saved["issues"]) == saved["issues_total"] == 212
     compact = verify.fetch(base, f'/api/history/{run["id"]}?view=report')
@@ -648,6 +677,7 @@ def verify_quality(base, folder):
     assert values(run(gmv=skip, units=skip, classes={"DOT":"商品"})) == (110, 6)
     passed = run(gmv=skip, units=skip)
     assert values(passed) == (100, 5) and "100.0%" in passed["conclusion"]["summary"]
+    verify_replay(base, passed, [path])
     assert "未覆盖" in passed["conclusion"]["scope"] and "未选指标" in passed["conclusion"]["scope"]
     assert len(original["conclusion"]["top"]) == 2
     with test_cloud() as adapter:
@@ -724,7 +754,17 @@ def verify_quality(base, folder):
         return call(f"history/{identity}")
     def row(result):
         return result["metrics"]["gmv"]["rows"][0]
+    export = {"kind":"html", "run_id":original["id"]}
+    stamp = call("export/preview", export)["stamp"]
     call("verdict", {"run_id":original["id"], "metric":"gmv", "bucket":"2026-01", "verdict":"已修复"})
+    stale = Request(base + "/api/export", data=audit.encode(export).encode(),
+                    headers={"Content-Type":"application/json", "X-Audit-Confirmed":stamp})
+    try:
+        urlopen(stale).close()
+    except HTTPError as err:
+        assert err.code == 400 and "重新确认" in json.load(err)["error"]
+    else:
+        raise AssertionError("人工标注变化后仍能使用旧导出确认戳")
     marked = report(original["id"])
     assert row(marked)["retest"]["status"] == "待复验"
     assert marked["conclusion"]["awaiting"] == 1 and "复跑" in marked["conclusion"]["action"]
@@ -755,7 +795,6 @@ def verify_quality(base, folder):
         book.save(path)
     packet["version"] = call("import", {"path":str(path)})["version"]
     assert "明细合计不符" in run(gmv=skip)["metrics"]["gmv"]["blocked"]
-    from urllib.request import urlopen
     with urlopen(verify.confirmed_export(base, final["id"])) as response:
         text = response.read().decode()
         assert "已复验" in text and "建议动作" in text and "复验条件" in text and "稽核结论" in text
@@ -806,6 +845,7 @@ def verify_datasets(base, folder):
     assert [(run["metrics"][k]["rows"][0]["status"],run["metrics"][k]["rows"][0]["expected"])
             for k in rules] == [("通过",1235.56),("通过",2)]
     assert "映射后" in server.report_md.render(run)
+    verify_replay(base, run, data["path"].splitlines())
     with test_cloud():
         cloud_run = call("run", {**packet, "baseline_type":"cloud"})
     exported = call("baselines/export", {"run_id":cloud_run["id"]})
@@ -960,11 +1000,13 @@ def verify_confirmations(base, folder):
     assert run["metrics"]["gmv"]["rows"][0]["status"] == "通过"
     assert run["metrics"]["gmv"]["sql_checks"]["business"]["rule"]["different"] == 0
     assert "月/日/年" in server.report_md.render(run)
+    verify_replay(base, run, [path])
     layout["03"].update(decimal="comma",date_order="dmy")
     opened = call("import", {"mapping":layout})
     assert opened["period"]["detail"] == ["2026-04"]
     run = call("run", {**packet,"version":opened["version"],"months":["2026-04"]})
     assert run["metrics"]["gmv"]["rows"][0]["expected"] == 1.234
+    verify_replay(base, run, [path])
     assert run["period"]["excluded_report"] == ["2026-03"]
     assert audit.numeric("1.234,56","dot") == "1.234,56"
     assert audit.numeric("1.234,56","comma") == 1234.56
@@ -1040,6 +1082,41 @@ def verify_cache(path):
             raise AssertionError("Unexpected query accepted")
 
 
+def verify_monthly(folder):
+    history = folder / "monthly.sqlite3"
+
+    def record(month, amount, *, filename="monthly.xlsx", mapping="same", rule=verify_formats.RULE):
+        book = verify_formats.make_case(folder / filename, day=month+"-12", month=month, amount=amount, reported=amount)
+        run = audit.run_audit(book, {"gmv": rule}, "excel")
+        run["mapping_hash"] = mapping
+        return server.save_run(history, run)
+
+    def change(run):
+        return run["monthly"]["metrics"]["gmv"][run["months"][0]]
+
+    first = record("2025-01", 100)
+    assert change(first) == {"mom":"不可比", "yoy":"不可比", "signal":"历史不足"}
+    for month in range(2, 13):
+        if month != 5:
+            last = record(f"2025-{month:02}", 100 + month % 2)
+    assert change(last)["signal"] == "区间内"
+    incomplete = record("2026-01", 200)
+    assert change(incomplete)["mom"] == "+100.00%" and change(incomplete)["yoy"] == "不可比"
+    record("2025-05", 101)
+    record("2025-12", 13, mapping="different")
+    record("2025-12", 14, rule=dict(verify_formats.RULE, deduplicate=False))
+    record("2025-12", 15, filename="other.xlsx")
+    spike = record("2026-01", 200)
+    assert change(spike) == {"mom":"+100.00%", "yoy":"+100.00%", "signal":"高于上限", "level":"提示"}
+    assert spike["conclusion"]["passed"] == 1 and spike["conclusion"]["notices"] == 0
+    assert spike["metrics"]["gmv"]["rows"][0]["severity"] == "正常"
+    assert "3σ" in report_md.render(spike) and "提示 · 高于上限" in report_md.render(spike)
+    assert change(server.get_history(history, incomplete["id"])) == change(incomplete)
+    assert change(record("2026-03", 90)) == {"mom":"不可比", "yoy":"不可比", "signal":"历史不足"}
+    record("2026-04", 0)
+    assert change(record("2026-05", 10))["mom"] == "不可比（基期为零）"
+
+
 def verify_report_outputs():
     bucket = "2026-01"
     rounded = audit.compare({bucket: 100.02 + 0.005}, {bucket: 100.03}, 2)
@@ -1057,6 +1134,10 @@ def verify_report_outputs():
     assert card["metrics"][0]["delta"] == card["top"][0][2] == "+31.8328 个百分点"
     text = report_md.render(run)
     assert "+31.8328 个百分点" in text and "35.7985%" in text and "原始内容" not in text
+    sections = ["一、管理层摘要", "二、关键发现", "三、证据明细", "四、建议与局限"]
+    assert [line[3:] for line in text.splitlines() if line.startswith("## ")] == sections
+    assert "对得上 0 组，对不上 1 组，算不了 0 组" in text
+    assert "报表偏高 +31.8328 个百分点" in text and "证据不足" in text
     assert "检查状态 | 10" in text and "B4" not in text and text.index("建议动作") < text.index("附录")
     content = excel_export.build_export(run, [["conversion", bucket]])
     with closing(load_workbook(BytesIO(content))) as book:
@@ -1262,6 +1343,7 @@ def verify_distribution(base, folder):
     assert all(v == "未提供" for v in demo["timing"].values()) and len(demo["timing"]) == 4
     with patch("server.excel_export.build_export") as xlsx, patch("server.report_md.render") as markdown:
         reject("export", {"run_id": demo["id"], "selection": [["orders", "2026-01"]]})
+        reject("export", {"run_id": demo["id"], "kind": "html"})
         reject(f"markdown/{demo['id']}")
         xlsx.assert_not_called()
         markdown.assert_not_called()
@@ -1270,6 +1352,10 @@ def verify_distribution(base, folder):
     with urlopen(verify.confirmed_export(base, demo["id"], [["orders", "2026-01"]])) as response:
         with closing(load_workbook(BytesIO(response.read()))) as wb:
             assert wb["筛查结果"]["G8"].value == 1
+            query = demo["metrics"]["orders"]["sql"]
+            sheet = wb["可复现 SQL"]
+            assert sheet["E8"].value == query and sheet["D8"].value == audit.fingerprint(query)
+            assert "ROW_NUMBER()" in query and "audit.map_statuses" in sheet["E9"].value
     call("demo/clear", {"run_id": demo["id"]})
     assert before == call("history")
 
@@ -1343,6 +1429,7 @@ def main():
     with TemporaryDirectory(dir=Path.cwd()) as d, server.DashboardServer(("127.0.0.1", 0), server.Dashboard) as http:
         folder = Path(d)
         path = fixture(folder)
+        verify_monthly(folder)
         verify_report_outputs()
         verify_persistent_standards(folder)
         verify_cache(path)

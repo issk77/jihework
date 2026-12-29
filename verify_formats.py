@@ -34,6 +34,7 @@ def make_case(path, *, day="2026-01-12", amount=1234.56, state="已支付", mont
 
 
 def matrix(folder, full=False):
+    calamine_diagnostics(folder)
     for encoding in (["utf8", "gb18030"] if full else ["gb18030"]):
         path = folder / f"{encoding}.csv"
         path.write_text("订单号,交易状态\nX,已支付", encoding=encoding)
@@ -45,6 +46,21 @@ def matrix(folder, full=False):
             raise AssertionError("未预览确认的 CSV 不应直接预检")
         assert audit.load_input(str(path))["catalog"][0]["headers"][1] == ["X", "已支付"]
     path = folder / "variant.xlsx"
+    book = make_case(path)
+    # 1 行 × 4 列订单和 1 行 × 2 列月报，单表均低于上限，合计恰好到界。
+    limit = 64 * audit.layout.MIB + 2 * 1024 + 6 * 128
+    with patch.object(audit.layout, "MEMORY_LIMIT", limit):
+        audit.check_run_memory(book)
+        audit.load_input(str(path))
+    with patch.object(audit.layout, "MEMORY_LIMIT", limit - 1), patch.object(audit, "make_db") as make_db:
+        for call in (lambda: audit.load_input(str(path)), lambda: audit.run_audit(book, {"gmv": RULE}, "excel")):
+            try:
+                call()
+            except ValueError as exc:
+                assert "2 行、6 个映射单元格" in str(exc) and "内存" in str(exc) and "拆分" in str(exc)
+            else:
+                raise AssertionError("超限后不应继续导入或重算")
+        make_db.assert_not_called()
     cases = [
         ({"day": date(2026, 1, 12)}, None),
         ({"duplicate": True}, "重复列名"),
@@ -102,6 +118,26 @@ def matrix(folder, full=False):
     mixed_readers(folder)
     if full:
         large_case(folder)
+
+
+def calamine_diagnostics(folder):
+    from importlib.machinery import ModuleSpec
+    import workbook_reader as reader
+    package = folder / "python_calamine"
+    package.mkdir()
+    spec = ModuleSpec("python_calamine", None, is_package=True)
+    spec.submodule_search_locations = [str(package)]
+    other = "cp314" if ".cp313-" in reader.EXTENSION_SUFFIXES[0] else "cp313"
+    with patch.dict("sys.modules", {"python_calamine": None}):
+        for found, reason in ((None, "未安装"), (spec, "加载失败"), (spec, "不匹配")):
+            if reason == "不匹配":
+                (package / f"_python_calamine.{other}-win_amd64.pyd").touch()
+            with patch.object(reader, "find_spec", return_value=found):
+                try:
+                    with reader.open_workbook(folder / "old.xls"):
+                        raise AssertionError("缺少原生依赖时不能读取二进制文件")
+                except ValueError as exc:
+                    assert reason in str(exc) and "python-calamine" in str(exc), exc
 
 
 def mixed_readers(folder):

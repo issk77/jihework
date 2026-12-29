@@ -9,7 +9,7 @@ import baseline_mapping
 import datasets
 from contextlib import closing, ExitStack
 from datetime import datetime, timezone
-from run_comparison import compare_runs, attach_verdicts, historical_baseline, detect_drift, business_sql_changes
+from run_comparison import compare_runs, attach_verdicts, historical_baseline, detect_drift, business_sql_changes, monthly_comparison
 from errno import EADDRINUSE
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
@@ -34,6 +34,7 @@ import source_manifest
 from history_store import connect as get_db, cleanup
 import definition_checks
 import report_md
+import reproduction
 import agent_adapters
 import cloud_profiles
 import cloud_workbook
@@ -43,6 +44,7 @@ import model
 import metric_drafts
 import workbook_layout as layout
 from workbook_profile import sheet_profile
+from workbook_reader import load_calamine
 from openpyxl.utils.exceptions import InvalidFileException
 
 
@@ -50,6 +52,8 @@ ROOT = Path(__file__).resolve().parent
 ISSUE_PREVIEW_LIMIT = 200
 STATIC_PATHS = {
     "/": ("index.html", "text/html; charset=utf-8"),
+    "/vendor/echarts-6.1.0.min.js": ("vendor/echarts-6.1.0.min.js", "text/javascript; charset=utf-8"),
+    "/dashboard.js": ("dashboard.js", "text/javascript; charset=utf-8"),
     "/report.js": ("report.js", "text/javascript; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/style.css": ("style.css", "text/css; charset=utf-8"),
@@ -60,7 +64,7 @@ APP_BUILD = audit.fingerprint([
     *(body.hex() for body, _ in STATIC.values()),
     *((ROOT / file).read_bytes().hex() for file in (
         "server.py", "baseline_mapping.py", "operations.py", "contributions.py", "standards.py", "source_manifest.py", "diagnostics.py", "audit_summary.py", "run_comparison.py", "datasets.py", "history_store.py", "baselines.py", "audit.py", "metrics.json", "metric_registry.py", "metric_drafts.py", "definition_checks.py", "report_md.py", "workbook_layout.py", "agent_review.py",
-        "agent_adapters.py", "model_numbers.py", "cloud_profiles.py", "cloud_workbook.py", "evidence.py", "excel_export.py", "model.py", "workbook_reader.py", "workbook_profile.py",
+        "agent_adapters.py", "model_numbers.py", "cloud_profiles.py", "cloud_workbook.py", "evidence.py", "excel_export.py", "reproduction.py", "model.py", "workbook_reader.py", "workbook_profile.py",
     )),
 ])
 LABELS = {key: values[0] for key, values in audit.METRICS.items()}
@@ -222,6 +226,7 @@ def last_file(path, new_path=None):
 
 def insert_run(db, result):
     result["checks"] = audit_summary.findings(result)
+    result["monthly"] = monthly_comparison(db, result)
     for change in result.get("rule_changes", []):
         change["description"] = audit_summary.change_text(change)
     result["created"] = datetime.now(timezone.utc).isoformat(timespec="microseconds")
@@ -306,6 +311,8 @@ def get_history(path, run_id=None, *, preview=False, with_source=False):
             items = db.execute("""SELECT item.value FROM runs r, json_each(r.result, '$.issues') item
                                    WHERE r.id = ? LIMIT ?""", (run_id, ISSUE_PREVIEW_LIMIT))
             result["issues"] = [json.loads(item[0]) for item in items]
+        if "monthly" not in result:
+            result["monthly"] = monthly_comparison(db, result)
         attach_verdicts(db, result)
     if not with_source:
         result.pop("input_ref", None)
@@ -395,6 +402,18 @@ def clear_demo(history, identity):
     return {"removed": identity}
 
 
+def export_context(history, run_id):
+    run = get_history(history, run_id, with_source=True)
+    review = agent_review.review_state(history, run)
+    accepted = agent_review.approved(review)
+    # Bind the confirmation to the final, human-approved text, including its evidence links.
+    run["accepted_review"] = {"items": [
+        {"metric": item["metric"], "evidence_ids": item["evidence_ids"],
+         "review": {"decision": item["review"]["decision"], "final_assessment": accepted[item["metric"]]}}
+        for item in review.get("items", []) if item["metric"] in accepted]}
+    return run
+
+
 def export_manifest(run, kind, selection=None):
     if kind not in ("xlsx", "markdown", "html"):
         raise ValueError("请选择导出格式。")
@@ -422,7 +441,7 @@ def export_manifest(run, kind, selection=None):
     if source.get("note") not in (None, "", "未提供"):
         notes.append("基线")
     keys = [label for name, label in (("order_id", "订单号"), ("session_id", "会话号"), ("product_id", "商品编码"),
-                                      ("refund_id", "退款单号"), ("客户", "客户编号")) if name in ids]
+                                      ("refund_id", "退款单号"), ("客户", "客户编号"), ("user_id", "用户 ID")) if name in ids]
     scope = (f"筛选 {len(rows)} 组，行级问题不受筛选限制" if excel else "整份报告，不受筛选限制")
     sheets = [s for file in run.get("quality", {}).get("files", []) for s in file.get("sheets", [])]
     hidden = [s["name"] for s in sheets if s.get("visibility") in ("hidden", "veryHidden")]
@@ -434,6 +453,8 @@ def export_manifest(run, kind, selection=None):
              (f"行级问题　{len(issues)} 项，含可用原值" + (f"，另含 {len(samples)} 条质量样例" if samples else "")
               if kind != "markdown" else "行级问题仅汇总数量和位置，不单列原始问题值。"),
              "备注　" + ("、".join(notes) or "无判定或基线备注"),
+             "含校验 SQL 全文与清洗脚本，包括明细列映射、状态原值、排除位置及去重规则。"
+             + ("脚本按所选指标复算全部期间分组。" if excel else ""),
              "请留意口径文本、SQL 及已采纳的复核内容中可能存在的敏感信息。"]
     return {"lines": lines, "stamp": audit.fingerprint([kind, run, selection])}
 
@@ -490,9 +511,9 @@ class Dashboard(BaseHTTPRequestHandler):
             elif path == "/api/history":
                 self.send_json(get_history(self.server.history_path))
             elif path.startswith("/api/markdown/") and path.rsplit("/", 1)[-1].isdigit():
-                run = get_history(self.server.history_path, int(path.rsplit("/", 1)[-1]))
+                run = export_context(self.server.history_path, int(path.rsplit("/", 1)[-1]))
                 self.require_export(run, "markdown")
-                review = agent_review.review_state(self.server.history_path, run)
+                review = run.pop("accepted_review")
                 self.send_content(report_md.render(run, review, f"http://127.0.0.1:{self.server.server_port}").encode("utf-8"), "text/markdown; charset=utf-8",
                                   filename=f"audit-{run['id']}.md")
             elif path.startswith("/api/history/") and path.rsplit("/", 1)[-1].isdigit():
@@ -559,10 +580,8 @@ class Dashboard(BaseHTTPRequestHandler):
                 if type(payload.get("run_id")) is not int:
                     raise ValueError("请选择要导出的报告。")
                 kind = payload.get("kind")
-                run = get_history(history, payload["run_id"], preview=kind == "html")
+                run = export_context(history, payload["run_id"])
                 info = export_manifest(run, kind, payload.get("selection"))
-                if kind == "html":
-                    info["report"] = run
                 self.send_json(info)
                 return
             if self.path == "/api/demo":
@@ -779,6 +798,7 @@ class Dashboard(BaseHTTPRequestHandler):
                 kind = "cloud"
             if mode != "excel" and not (mode == "source" and self.path != "/api/run"):
                 raise ValueError("请选择一个当前报表。")
+            audit.check_run_memory(workbook)
             original_hash = audit.fingerprint(workbook["reports"])
             workbook = audit.prepare_run(workbook, payload)
             active = audit.active_rules(workbook, payload["rules"])
@@ -919,6 +939,8 @@ class Dashboard(BaseHTTPRequestHandler):
                              choice=(kind, reference) if reference else None)
             # History and exports need every issue. Limit only the HTTP response.
             self.send_json({**saved, "issues": saved["issues"][:ISSUE_PREVIEW_LIMIT]})
+        except MemoryError:
+            self.send_json({"error": "本机可用内存不足，操作已停止。请关闭其他大型程序，按月份拆分明细和对应报表后重试。"}, 503)
         except (ValueError, TypeError, OSError, BadZipFile, InvalidFileException) as error:
             self.send_json({"error": str(error)}, 400)
         except sqlite3.Error as error:
@@ -931,20 +953,32 @@ class Dashboard(BaseHTTPRequestHandler):
         stamp = self.headers.get("X-Audit-Confirmed")
         if not stamp or stamp != export_manifest(run, kind, selection)["stamp"]:
             raise ValueError("请先查看敏感内容清单并确认导出。报告或筛选变化后需要重新确认。")
+        run["replay"] = reproduction.script(run, {k for k, _ in selection} if kind == "xlsx" else None)
+        run.pop("input_ref", None)
 
     def report_action(self, payload):
         if not isinstance(payload, dict) or type(payload.get("run_id")) is not int:
             raise ValueError("缺少运行编号。")
         history = self.server.history_path
-        run = get_history(history, payload["run_id"], preview=self.path != "/api/export")
-        if self.path == "/api/verdict":
-            self.send_json(save_verdict(history, run, payload))
-        elif self.path == "/api/export":
-            self.require_export(run, "xlsx", payload.get("selection"))
-            review = agent_review.review_state(history, run)
+        if self.path == "/api/export":
+            run = export_context(history, payload["run_id"])
+            kind = payload.get("kind", "xlsx")
+            if kind not in ("xlsx", "html"):
+                raise ValueError("请选择导出格式。")
+            self.require_export(run, kind, payload.get("selection"))
+            review = run.pop("accepted_review")
+            if kind == "html":
+                run["issues_total"] = len(run.get("issues", []))
+                run["issues"] = run.get("issues", [])[:ISSUE_PREVIEW_LIMIT]
+                self.send_json({"report": run, "review": review})
+                return
             content = excel_export.build_export(run, payload.get("selection"), review)
             self.send_content(content, "application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
                               filename=f"audit-filtered-{run['id']}.xlsx")
+            return
+        run = get_history(history, payload["run_id"], preview=True)
+        if self.path == "/api/verdict":
+            self.send_json(save_verdict(history, run, payload))
         elif self.path == "/api/agent/run":
             provider = payload.get("provider", "cloud")
             cloud = payload.get("cloud")
@@ -971,6 +1005,10 @@ def main():
     parser.add_argument("--history", type=Path, default=ROOT / "data" / "history.sqlite3")
     parser.add_argument("--open", action="store_true", help="open the dashboard in the default browser")
     options = parser.parse_args()
+    try:
+        load_calamine()
+    except ImportError as error:
+        logging.warning("%s .xls 和 .xlsb 暂不可用，现代 Excel 文件改用 openpyxl，CSV 和 TSV 不受影响。", error)
     port = options.port
     if options.open:
         running = running_instance(port)

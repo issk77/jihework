@@ -1,5 +1,6 @@
 __pycache__/
 .deps/
+.tmp/
 .edge-test/
 data/
 reports/
@@ -11,3 +12,7 @@ reports/
 metrics.json.lock*
 .metrics-*
 samples/*.xlsx
+samples/olist/
+olist_*_dataset.csv
+product_category_name_translation.csv
+brazilian-ecommerce*.zip

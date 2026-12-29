@@ -1,7 +1,6 @@
 """Analyst review queue and a portable, Markdown report."""
 
 from collections import Counter
-from decimal import Decimal
 from html import escape
 import re
 
@@ -32,6 +31,11 @@ def clean(value):
     return re.sub(r"([\\|\x60*_\[\]#!])", r"\\\1", escape(" ".join(text.split()), quote=False))
 
 
+def code_block(language, text):
+    fence = "`" * max(3, 1 + max(map(len, re.findall(r"`+", text)), default=0))
+    return [fence + language, text, fence, ""]
+
+
 def render(run, review=None, base_url=""):
     definitions = audit.run_definitions(run)
     metrics = [(k, run["metrics"][k]) for k in definitions]
@@ -41,7 +45,7 @@ def render(run, review=None, base_url=""):
     lines = [f'# 指标稽核报告 · #{run["id"]} · {clean(audit.period_text(run))}', "",
              f'{clean(run["name"])} · {run["created"]} · {clean(plain(run["engine"]))}', "",
              reference_label + " · " + plain(run["baseline_info"]["version_note"]) if standard else
-             "差额 = 报表上的值 − 按规则算出的值。各指标使用各自单位，转化率差额使用百分点。", ""]
+             "差额 = 报表上的值 − 按规则算出的值。各指标使用各自单位，百分比指标差额使用百分点。", ""]
 
     def table(headers, rows):
         lines.extend(["| " + " | ".join(headers) + " |", "|" + "---|" * len(headers)])
@@ -51,83 +55,54 @@ def render(run, review=None, base_url=""):
     card = run.get("conclusion") or conclusion(run)
     mode = "业务标准判定" if run.get("baseline_info", {}).get("standard") else "业务报表" if run["mode"] == "excel" else "非业务报表来源，未核验生产报表"
     rows = [(k, r) for k, m in metrics for r in m.get("rows", [])]
-    pending = sum(1 for _, r in rows if r["status"] != "通过" and not r.get("judgment"))
-    headline = f"{card['passed']}/{card['groups']} 对得上"
-    if not card["groups"]:
-        headline = "没有可核对的分组"
-    elif card["groups"] == card["passed"] and not card["blocked"]:
-        headline = f"{card['groups']} 组全部对得上"
-    for count, text in ((card["deviations"], "对不上"), (card["stopped"], "算不了")):
-        if count:
-            headline += f"，{count} 组{text}"
-    lines.extend([f"## 稽核结论 · {headline}", "", f"{mode} · 对不上 {card['deviations']} 组 · 算不了 {card['stopped']} 组 · 待标注 {pending} 组", ""])
+    lines.extend(["## 一、管理层摘要", "", f"**稽核结论 · {mode}**　共 {card['groups']} 组，"
+                  f"对得上 {card['passed']} 组，对不上 {card['deviations']} 组，算不了 {card['stopped']} 组。", ""])
     if card["blocked"]:
-        lines.extend([f"另有 {len(card['blocked'])} 项指标算不了，未计入组数。", ""])
-    wrong = [(k, r) for k, r in rows if r["status"] == "数值偏差" and r.get("difference") is not None]
-    for key, row in sorted(wrong, key=lambda item: -abs(Decimal(str(item[1]["difference"]))))[:3]:
-        spec = definitions[key]
-        bucket = row["bucket"]
-        data = row.get("distribution") or {}
-        hits = [t for t in run["metrics"][key].get("trials", []) if not t.get("skipped")
-                and t["state"] == "可复现" and bucket in t["matched"]]
-        trial = next((t for t in hits if t["title"] == data.get("trial")), hits[0] if hits else None)
-        group = data.get("dimensions", {}).get("订单状态", {})
-        peak = group.get("largest") or {}
-        added = next((v for v in group.get("values", []) if v["label"] == peak.get("label")
-                      and not v["count"] and v.get("candidate_count")), None)
-        cause, suggestion = "原因还没定位到，先看维度分解", "核对明细行和报表的取数规则"
-        if trial:
-            cause = f"可能与「{trial['title']}」有关，试算能对上"
-            suggestion = "核对报表是否使用了这条规则"
-            if (trial["title"] == data.get("trial") and "状态" in trial["title"] and added
-                    and Decimal(str(peak["delta"])) == Decimal(str(row["difference"]))):
-                amount = measure(key, spec, row["difference"]) if key == "orders" else "金额" if key == "gmv" else "数量"
-                cause = f"报表可能把「{peak['label']}」的{amount}也算进去了"
-                suggestion = f"核对报表是否排除了「{peak['label']}」"
-            if trial.get("regressions"):
-                suggestion += f"。若全用此规则，另有 {len(trial['regressions'])} 组会对不上"
-        reference = (row.get("bounds") or {}).get("label") or "报表 " + measure(key, spec, row["reported"])
-        lines.extend([f"### {clean(label[key])} · {clean(bucket)} · {clean(measure(key, spec, row['difference'], True))}", "",
-                      clean(plain(cause)) + "。", "", clean(reference) + " · 按规则 " + clean(measure(key, spec, row["expected"])),
-                      "", "建议" + clean(suggestion) + "。", ""])
-    lines.extend(["<details><summary>指标结果与核对建议</summary>", "", clean(plain(card["summary"])), ""])
-    lines.extend([card["snapshot"], ""])
-    if card["refund_warning"]:
-        lines.extend([clean(card["refund_warning"]), ""])
-    for note in card.get("review_notes", []):
-        lines.extend(["- **需核对** " + clean(plain(note)), ""])
-        if plain(note) != note:
-            lines.extend(["  （Excel 核验原文 · " + clean(note) + "）", ""])
+        lines.extend([f"另有 {len(card['blocked'])} 项指标未完成，未计入组数。", ""])
+    if card["highlights"]:
+        lines.extend(["### Top 3 偏差", "", clean(plain(card["ranking"])), ""])
+        table(["指标", "分组", "方向与差额", "可能原因", "建议动作"],
+              [(h["label"], h["bucket"], h["direction"] + " " + h["delta"],
+                plain(h["cause"]) + (" · 人工标注 " + h["verdict"] if h["verdict"] else ""),
+                plain(h["advice"])) for h in card["highlights"]])
+    else:
+        lines.extend(["无可列示的数值偏差。", ""])
+    lines.extend(["**建议动作** " + clean(plain(card["actions"][0])), "",
+                  "## 二、关键发现", "", f"对得上占 {card['rate']} · 重要偏差 {card['important']} 组 · 提示 {card['notices']} 组", ""])
     for line in card["blocked"]:
         lines.extend(["- " + clean(plain(line)), ""])
     table(["指标", "对得上", "对不上", "算不了", "最大偏差组", "差额"],
           [(m["label"], m["passed"], m["deviations"], m["blocked"], m["peak"] or "—",
             plain(m["reason"]) or m["delta"]) for m in card["metrics"]])
-    if card["top"]:
-        lines.extend(["### 主要偏差", "", clean(plain(card["ranking"])), ""])
-        table(["指标", "分组", "差额", "证据状态", "依据"], card["top"])
-    lines.extend(["### 建议动作", "", *("- " + clean(plain(action)) for action in card["actions"]), ""])
-    lines.extend(["</details>", "", "<details open><summary>对账明细</summary>", ""])
+    monthly = run.get("monthly", {})
+    if monthly.get("metrics"):
+        lines.extend(["### 月度变化与波动提示", "", clean(monthly["method"]), ""])
+        table(["指标", "月份", "重算值", "环比", "同比", "统计波动"],
+              [(label[k], r["bucket"], measure(k, definitions[k], r["expected"]), change["mom"], change["yoy"],
+                ("提示 · " if change.get("level") else "") + change["signal"])
+               for k, r in rows if (change := monthly["metrics"].get(k, {}).get(r["bucket"]))])
+    lines.extend(["## 三、证据明细", "", "<details open><summary>对账明细</summary>", ""])
     table(["指标", "分组", reference_label if standard else "报表上的值", "按规则算出的值", "差额", "状态", "级别"],
           [(label[k], r["bucket"], (r.get("bounds") or {}).get("label") or measure(k, definitions[k], r["reported"]),
             measure(k, definitions[k], r["expected"]), measure(k, definitions[k], r["difference"], True),
             plain(r.get("outcome") or r["status"]), plain(r.get("severity"))) for k, r in rows])
-    lines.extend(["</details>", "", "<details><summary>覆盖范围与诊断</summary>", ""])
+    lines.extend(["</details>", "", "<details><summary>可复现 SQL · 校验 SQL 全文与指纹</summary>", "",
+                  "仅展示保存的查询。指纹使用 audit.fingerprint，对 SQL 的 JSON 字符串按 UTF-8 计算 SHA-256。", ""])
+    for query in card["queries"]:
+        lines.extend(["### " + clean(query["label"]) + " · " + query["title"], ""])
+        if query["sql"]:
+            lines.extend(["指纹 `" + query["fingerprint"] + "`", "", *code_block("sql", query["sql"])])
+    lines.extend(["</details>", ""])
+    if replay := run.get("replay"):
+        lines.extend(["<details><summary>清洗与映射脚本</summary>", ""])
+        lines.extend(code_block("python", replay["script"]) if "script" in replay else [replay["reason"], ""])
+        lines.extend(["</details>", ""])
+    lines.extend(["<details><summary>覆盖范围与诊断</summary>", ""])
     for section in diagnostics.tables(run):
         lines.extend(["### " + plain(section["title"]), "", plain(section["note"]), ""])
         if section["rows"]:
             table(list(map(plain, section["headers"])), [(*row[:-1], plain(row[-1])) for row in section["rows"]])
-    lines.extend(["### 覆盖范围与限制", "", clean(plain(card["scope"])), ""])
-    for line in card["policies"]:
-        lines.extend(["- " + clean(plain(line)), ""])
-    if run.get("gaps"):
-        lines.extend([f"**{len(run['gaps'])} 项计算规则无文档依据。**", ""])
-    if run.get("unverifiable"):
-        lines.extend([f"**{len(run['unverifiable'])} 项无法复验，详见附录。**", ""])
     lines.extend(["</details>", ""])
-    if accepted := agent_review.approved(review):
-        lines.extend(["## AI 建议（人工采纳）", ""])
-        table(["指标", "人工复核后"], [(label[key], text) for key, text in accepted.items()])
     lines.extend(["<details><summary>附录 · 复验记录、计算规则、数据质量与分组证据</summary>", ""])
     lines.extend(["**复验条件** " + clean(plain(card["retest"])), ""])
     retests = [(label[k], r) for k, m in metrics for r in m.get("rows", []) if r.get("retest")]
@@ -163,7 +138,7 @@ def render(run, review=None, base_url=""):
     table(["指标", "单位", "单位依据"], [(v["label"], v.get("unit"), plain(v.get("unit_source"))) for v in definitions.values()])
     if notice := audit.isolation_notice(run):
         lines.extend([f"**{clean(plain(notice))}**（原名：已隔离 {run['isolation']['count']} 行）", ""])
-    lines.extend(["## 文档与代码核对", ""])
+    lines.extend(["### 文档与代码核对", ""])
     fields = [(label[key], audit.FIELDS[field]["label"], item["state"],
                display(field, run["rules"][key].get(field)),
                (item["cell"] + "「" + item["quote"] + "」") if item.get("cell") else
@@ -184,7 +159,7 @@ def render(run, review=None, base_url=""):
             lines.extend(["未核验业务 SQL 的指标包括 " + "、".join(map(clean, missing)) + "。仅凭静态报表不能确认取数逻辑。", ""])
     else:
         lines.extend(["此报告使用非业务报表来源，不能视为生产报表的执行记录。", ""])
-    lines.extend(["## 计算规则变更与数值漂移", ""])
+    lines.extend(["### 计算规则变更与数值漂移", ""])
     for c in run.get("rule_changes", []):
         lines.append(f'- {clean(label[c["metric"]])} · 对比 #{c["baseline_id"]} · {clean(plain(change_text(c)))}')
     for title, text in audit.provenance_lines(run):
@@ -218,7 +193,7 @@ def render(run, review=None, base_url=""):
                 measure(d["metric"], definitions[d["metric"]], d.get("after_expected")), measure(d["metric"], definitions[d["metric"]], d["before_delta"], True), measure(d["metric"], definitions[d["metric"]], d["after_delta"], True), plain(d["before"] + " → " + d["after"]))
                for d in run["drift"]])
     if issues := run.get("issues"):
-        lines.extend([f"## 行级问题 · 共 {len(issues)} 项", "", "按类型汇总，完整记录见筛查 Excel。", ""])
+        lines.extend([f"### 行级问题 · 共 {len(issues)} 项", "", "按类型汇总，完整记录见筛查 Excel。", ""])
         counts = Counter((i["severity"], i["problem"]) for i in issues)
         samples = {}
         for issue in issues:
@@ -228,7 +203,7 @@ def render(run, review=None, base_url=""):
                 samples[group].append(f'{issue["sheet"]}!{issue["cell"]}')
         table(["级别", "问题", "数量", "位置样例"],
               [(plain(level), plain(title), count, "、".join(samples[level, title])) for (level, title), count in counts.items()])
-    lines.extend(["## 风险清单", ""])
+    lines.extend(["### 风险清单", ""])
     for risk in run["risks"]:
         scope = risk.get("scope") or f'{risk["count"]} 处'
         lines.append(f'- {clean(plain(risk["title"]))} · {clean(plain(scope))}')
@@ -250,7 +225,7 @@ def render(run, review=None, base_url=""):
               "、".join(p["buckets"]), plain(p["title"] + "。" + p["note"])) for p in proof])
     first_tolerance = True
     for key, metric in metrics:
-        lines.extend(["## " + clean(label[key]), ""])
+        lines.extend(["### " + clean(label[key]), ""])
         spec = definitions[key]
         if spec.get("legacy"):
             lines.extend(["旧版记录未保存完整指标配置，名称和格式按可用信息还原。", ""])
@@ -290,7 +265,24 @@ def render(run, review=None, base_url=""):
                     len(t["regressions"]) if "regressions" in t else "—",
                     "、".join(f"{b} {measure(key, spec, n, True) if n is not None else '缺组'}" for b, n in t.get("residuals", {}).items()),
                     plain(t.get("skipped")) or "、".join(f"{b} {measure(key, spec, n, True)}" for b, n in t["reductions"].items())) for t in trials])
-        if metric.get("sql"):
-            lines.extend(["### 校验 SQL", "", *("    " + line for line in metric["sql"].splitlines()), ""])
-    lines.append("</details>")
+    lines.extend(["</details>", "", "## 四、建议与局限", "", "### 建议动作", "",
+                  *("- " + clean(plain(action)) for action in card["actions"]), ""])
+    if accepted := agent_review.approved(review):
+        lines.extend(["### AI 建议（人工采纳）", ""])
+        table(["指标", "人工复核后"], [(label[key], text) for key, text in accepted.items()])
+    lines.extend(["### 覆盖范围与限制", "", clean(plain(card["scope"])), ""])
+    for line in card["policies"]:
+        lines.extend(["- " + clean(plain(line)), ""])
+    if run.get("gaps"):
+        lines.extend([f"**{len(run['gaps'])} 项计算规则无文档依据。**", ""])
+    if run.get("unverifiable"):
+        lines.extend([f"**{len(run['unverifiable'])} 项无法复验，详见附录。**", ""])
+    lines.extend([card["snapshot"], ""])
+    if card["refund_warning"]:
+        lines.extend([clean(card["refund_warning"]), ""])
+    for note in card.get("review_notes", []):
+        lines.extend(["- **需核对** " + clean(plain(note)), ""])
+        if plain(note) != note:
+            lines.extend(["  （Excel 核验原文 · " + clean(note) + "）", ""])
+
     return "\n".join(lines) + "\n"

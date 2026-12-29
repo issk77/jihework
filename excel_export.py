@@ -143,11 +143,11 @@ def build_export(run, selection, review=None):
         # Stable B:Q layout for existing imports. Keep supporting columns accessible.
         for col in "HJLMNPQ":
             sheet.column_dimensions[col].hidden = True
-        show_points = any(key == "conversion" and definitions[key].get("unit") == "%" for key, _ in rows)
+        show_points = any(definitions[key].get("unit") == "%" for key, _ in rows)
         if show_points:
             sheet.column_dimensions["G"].hidden = True
             sheet.column_dimensions["R"].width = 25
-            sheet["R7"] = "差额（转化率用百分点）"
+            sheet["R7"] = "差额（比率用百分点）"
             sheet["R7"].font = Font(name=FONT, size=10, bold=True, color=INK)
             sheet["R7"].fill = PatternFill("solid", fgColor="E9F2F6")
         sheet["B5"].alignment = Alignment(wrap_text=True, vertical="center")
@@ -193,12 +193,12 @@ def build_export(run, selection, review=None):
                 accepted.get(metric),
             ), widths, definitions[metric]["excel_format"])
             spec = definitions[metric]
-            if metric == "conversion" and spec.get("unit") == "%":
+            if spec.get("unit") == "%":
                 for col in ("E", "F"):
                     sheet[f"{col}{index}"].number_format = "0.0000%"
             if show_points:
                 # Preserve the signed raw delta in G and provide a sortable display value.
-                points = metric == "conversion" and spec.get("unit") == "%"
+                points = spec.get("unit") == "%"
                 cell = sheet[f"R{index}"]
                 cell.value = float(Decimal(row["difference"]) * 100) if points and difference is not None else difference
                 cell.number_format = '+0.0000" 个百分点";-0.0000" 个百分点";0.0000" 个百分点"' if points else spec["excel_format"]
@@ -238,15 +238,27 @@ def build_export(run, selection, review=None):
                 add_row(refs, index, (item["id"], definitions[item["metric"]]["label"], item["state"], item["title"],
                                      item["note"], item["sql"]), ref_widths)
             refs.auto_filter.ref = f"B7:G{7 + len(chosen)}"
+        replay = book.create_sheet("可复现 SQL")
+        sizes = (20, 28, 38, 105)
+        setup_sheet(replay, "可复现 SQL 与清洗脚本", "同一段按行序拼接正文，不另加换行。指纹使用 audit.fingerprint。",
+                    ("指标", "内容", "SQL 指纹", "正文"), sizes)
+        chosen = {key for key, _ in rows}
+        blocks = [(q["label"], q["title"], q["fingerprint"], q["sql"]) for q in card["queries"] if q["key"] in chosen]
+        if script := run.get("replay"):
+            blocks.append(("本次运行", "清洗与映射脚本", "", script.get("script") or script["reason"]))
+        for label, title, digest, text in blocks:
+            # Keep every part well below Excel's cell length limit, including surrogate pairs.
+            for offset in range(0, max(len(text), 1), 15000):
+                add_row(replay, replay.max_row + 1, (label, title, digest, text[offset:offset+15000]), sizes)
         items = [item for item in (review or {}).get("items", [])
                  if item["metric"] in accepted and set(item["evidence_ids"]) & evidence_ids]
         if items:
             summary = book.create_sheet("Agent复核")
-            widths = (18, 36, 48, 44)
+            widths = (18, 84, 44)
             setup_sheet(summary, "Agent 复核建议", "与本次筛查证据相关的复核建议，关联编号见「原因与证据」。",
-                        ("指标", "归纳", "优先核对", "证据编号"), widths)
+                        ("指标", "人工复核后", "证据编号"), widths)
             for index, item in enumerate(items, 8):
-                add_row(summary, index, (definitions[item["metric"]]["label"], accepted[item["metric"]], item["next_check"],
+                add_row(summary, index, (definitions[item["metric"]]["label"], accepted[item["metric"]],
                                         "、".join(ref for ref in item["evidence_ids"] if ref in evidence_ids)), widths)
         book.save(output)
         return output.getvalue()
@@ -359,8 +371,8 @@ def add_context(sheet, run):
         append("基线期间", "、".join(info.get("months") or []) or "不可验证")
         if info.get("version_note"):
             append("版本说明", info["version_note"])
-    if "conversion" in run["rules"]:
-        append("转化率", "筛选含转化率时，R 列显示差额，转化率用百分点。隐藏的 G 列保留原始小数差额。")
+    if any(spec.get("unit") == "%" for spec in audit.run_definitions(run).values()):
+        append("比率", "筛选含比率时，R 列显示差额，比率用百分点。隐藏的 G 列保留原始小数差额。")
     for key, label in audit.TIME_LABELS.items():
         append(label, run.get("timing", {}).get(key, "未提供"))
     definitions = run_definitions(run)
