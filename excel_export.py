@@ -1,4 +1,4 @@
-"""Build an Excel handoff from the exact rows selected in the dashboard."""
+"""按看板筛选结果构建筛选 Excel 与分组对账 Excel，含纳入/排除行、坐标、贡献和检查结果页。"""
 
 from contextlib import closing
 from decimal import Decimal, ROUND_HALF_UP
