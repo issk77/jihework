@@ -1,4 +1,4 @@
-"""Verify model citations locally. Never treat metadata, IDs or dates as measurements."""
+"""核对模型结论中的数值引用是否存在于本次发送内容，防止把元数据、ID 或日期当测量值。"""
 
 from decimal import Decimal, ROUND_HALF_UP
 import re
