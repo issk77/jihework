@@ -1,4 +1,4 @@
-"""离线生成同一批明细的两份报表，核对埋错前后的全部分组。"""
+"""用同一批合成明细验证埋错前 9 组全通过、埋错后仅检出 3 处预置偏差，无需外部工作簿。"""
 from decimal import Decimal
 from pathlib import Path
 from tempfile import TemporaryDirectory
