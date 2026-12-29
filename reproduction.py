@@ -1,4 +1,4 @@
-"""Render stored queries and an offline replay script without opening the input or running SQL."""
+"""展示本次保存的可复现 SQL，并在用户确认导出后生成不含路径与原始行的离线 `replay.py`。"""
 from pprint import pformat
 
 import audit
