@@ -1,4 +1,4 @@
-"""Independent frozen observations and per-group comparison evidence."""
+"""冻结快照的保存与可比性筛选；并缓存模型独立 SQL 检查的逐组结果，供跨重启复用。"""
 from contextlib import closing
 from datetime import datetime, timezone
 from decimal import Decimal
