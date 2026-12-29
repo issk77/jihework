@@ -1,4 +1,4 @@
-"""Adapters all accept one audit task and return the same validated JSON."""
+"""将 HTTP、Codex CLI 与桌面 WorkBuddy ADAPTER 统一为相同 JSON 输出，并提供登录入口。"""
 
 from ipaddress import ip_address
 import json
