@@ -1,4 +1,4 @@
-"""Analyst review queue and a portable, Markdown report."""
+"""生成可独立阅读的 Markdown 稽核报告，并把自动生成的描述转成平实措辞而不改动证据与 SQL。"""
 
 from collections import Counter
 from html import escape
