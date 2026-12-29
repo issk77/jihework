@@ -1,4 +1,4 @@
-"""Human-reviewed metric SQL. Drafts exist only in this process until approval."""
+"""自定义指标 SQL 草稿的校验、试算、预览与人工审批；审批前仅存内存，批准后写入 `metrics.json`。"""
 
 from contextlib import closing, contextmanager
 from datetime import datetime, timezone
