@@ -1,3 +1,4 @@
+// 报告区渲染：管理层摘要、对账明细筛选、证据下钻、人工标注、对比表和导出确认。
 "use strict";
 
 async function confirmReport(run_id, kind, selection) {
