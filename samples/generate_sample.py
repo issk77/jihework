@@ -1,4 +1,4 @@
-"""生成三个月的合成订单和报表，不读取外部数据。"""
+"""生成三个月合成订单与埋错报表 `samples/synthetic.xlsx`，不读取外部数据。"""
 from collections import Counter
 from contextlib import closing
 from pathlib import Path
