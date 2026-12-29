@@ -1,3 +1,4 @@
+rem Windows 启动入口：隔离临时目录、选择便携运行时或 `.deps`，运行 `server.py --open`，支持 `--self-test`。
 @echo off
 setlocal
 cd /d "%~dp0"
