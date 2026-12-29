@@ -1,4 +1,4 @@
-"""Shared decisions and display values. Never modify the recorded audit."""
+"""从已保存的稽核结果派生展示值、偏差分级、量价拆解与管理层结论，只读不改写记录。"""
 from collections import Counter, defaultdict
 from decimal import Decimal, ROUND_HALF_UP
 from math import isfinite, ulp
