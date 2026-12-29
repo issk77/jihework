@@ -1,4 +1,4 @@
-"""离线核对看板的静态资源、报告接线和缺库提示。"""
+"""检查静态路由与脚本加载顺序、便携包资源清单、图表容器、报告筛选和缺库提示，并扫描远程资源引用。"""
 from html.parser import HTMLParser
 import re
 import unittest
