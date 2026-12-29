@@ -1,3 +1,4 @@
+rem Windows 入口：以相同运行时环境调用 `agent_adapters.py` 完成 Codex 登录与本地适配器检查。
 @echo off
 setlocal
 cd /d "%~dp0"
