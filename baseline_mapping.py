@@ -1,4 +1,4 @@
-"""Map external report columns independently of the current source workbook."""
+"""独立保存外部标准值 Excel 的工作表、表头行与指标列映射，支持换月复用且不受当前源文件影响。"""
 from contextlib import closing
 import json
 
