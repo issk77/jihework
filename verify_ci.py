@@ -1,4 +1,4 @@
-"""Self-contained regression suite. No local workbooks, API keys or network services."""
+"""无外部数据依赖的主回归套件：识别快照、格式、多文件分片、口径、基线、复验、HTTP 与离线模型检查。"""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager, redirect_stderr
 from io import BytesIO, StringIO
