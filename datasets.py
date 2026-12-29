@@ -1,4 +1,4 @@
-"""Local file selection, preview and reusable column mappings."""
+"""处理文件选择/暂存、多文件预览与同角色分片，按文件名数字模式保存和复用列映射方案。"""
 from contextlib import closing
 from hashlib import file_digest
 import json
