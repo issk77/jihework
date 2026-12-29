@@ -1,4 +1,4 @@
-"""Run the draft API against a disposable copy, including a restart."""
+"""在临时副本上验证自定义指标草稿的审批、并发、写入失败、迁移、备份恢复与历史导出，含重启验证。"""
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
 from http.server import ThreadingHTTPServer
