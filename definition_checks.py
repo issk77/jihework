@@ -1,4 +1,4 @@
-"""Extract only explicit business rules and retain their source locations."""
+"""从口径文档和补充文本中抽取显式业务规则，保留原文位置，并将冲突说法提交人工复核而非自动裁决。"""
 
 import re
 
