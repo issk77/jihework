@@ -619,7 +619,25 @@ def verify_model_numbers(history):
         return {"run_id": 7, "task_id": payload["task_id"], "items": [item]}
 
     assert agent_review.validate(reply(), payload)["items"][0]["confidence"] == "中"
+    for field in ("assessment", "next_check"):
+        for claim in ("已 核 实为重复入账", "差异源于接口漏传", "退款延迟导致偏差", "Root cause: duplicate import"):
+            with check.assertRaisesRegex(ValueError, "未核实"):
+                agent_review.validate(reply(**{field: claim}), payload)
+    confirmed = {**payload, "evidence": [{**payload["evidence"][0], "state": "已确认", "title": "差异源于运费"}]}
+    assert agent_review.validate(reply(assessment="差异源于运费。"), confirmed)["items"][0]["confidence"] == "高"
+    with check.assertRaisesRegex(ValueError, "未核实"):
+        agent_review.validate(reply(assessment="差异源于重复入账"), confirmed)
+    with check.assertRaisesRegex(ValueError, "未核实"):
+        agent_review.validate(reply(assessment="已确认重复入账"), confirmed)
+    agent_review.validate(reply(assessment="差额是-1235元"), payload)
+    pending = agent_review.validate(reply(assessment="请核对运费"), payload)
+    assert not agent_review.approved(pending)
+    for decision in ("采纳", "修改后采纳", "驳回"):
+        pending["items"][0]["review"] = {"decision": decision, "final_assessment": "复核文本"}
+        assert agent_review.approved(pending) == ({} if decision == "驳回" else {"gmv": "复核文本"})
     invented = reply(assessment="重算缺行1162")
+    with check.assertRaisesRegex(ValueError, "未核实"):
+        agent_review.validate(invented, payload)
     with check.assertRaisesRegex(ValueError, "引用了输入中不存在的数值：1162"):
         agent_review.validate(invented, payload)
     with check.assertRaisesRegex(ValueError, "同一指标"):
@@ -648,6 +666,9 @@ def verify_model_numbers(history):
 
         failed = review([invented, reply(next_check="检查799行")])
         assert failed["status"] == "failed" and "引用了输入中不存在的数值：799" in failed["error"]
+        unsupported = reply(assessment="差额由运费导致")
+        rejected = review([unsupported, unsupported])
+        assert rejected["status"] == "failed" and "未核实" in rejected["error"] and "items" not in rejected
         assert review([invented, reply()])["status"] == "done"
         assert review([json.JSONDecodeError("错误", "{", 1), reply()])["status"] == "done"
         assert review([ValueError("连接失败")])["status"] == "failed"
@@ -684,6 +705,18 @@ def verify_model_numbers(history):
     notes = [{"analysis": "主表 59.9 元"}, {"analysis": "明细 45 元"}]
     with patch("agent_adapters.run_adapter", side_effect=notes + [{"analysis": "主表约60元，明细45元"}]):
         assert cloud_workbook.analyze(None, "核对", parts)["calls"] == 3
+    with patch("agent_adapters.run_adapter", return_value={"analysis": "无法确定原因"}):
+        assert cloud_workbook.analyze(None, "核对", parts[:1])["analysis"] == "无法确定原因"
+    cause = "原因是漏记退款"
+    for output in ({"analysis": cause}, {"actions": [cause]}, {"limitation": cause},
+                   {"findings": [{"point": cause}]}, {"findings": [{"point": "金额", "evidence": cause}]}):
+        with patch("agent_adapters.run_adapter", return_value={**notes[0], **output}), \
+                check.assertRaisesRegex(ValueError, "未核实"):
+            cloud_workbook.analyze(None, "原因是漏记退款吗？", parts[:1])
+    for prefix in ([], notes):
+        with patch("agent_adapters.run_adapter", side_effect=prefix + [{"analysis": cause}] * 2), \
+                check.assertRaisesRegex(ValueError, "未核实"):
+            cloud_workbook.analyze(None, "核对", parts)
     wrong = {"analysis": "检查差额", "findings": [{"point": "金额", "evidence": "差14.9元"}]}
     with patch("agent_adapters.run_adapter", side_effect=notes + [wrong, wrong]) as calls, \
             check.assertRaisesRegex(ValueError, r"第 3/3 步失败.*实际请求 4 次，含重试 1 次.*引用了输入中不存在的数值：14\.9"):
