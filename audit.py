@@ -1,4 +1,4 @@
-"""Import workbooks and run built-in and approved metric checks."""
+"""稽核主引擎：装载工作簿与报表、生成 SQLite 只读沙箱和 SQL、按确认口径重算并逐组对比，输出行级问题与证据。"""
 
 from contextlib import closing, contextmanager
 from time import perf_counter
