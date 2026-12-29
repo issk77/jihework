@@ -1,4 +1,4 @@
-"""Historical comparisons and retest overlays, separate from HTTP and persistence."""
+"""基于已冻结结果做同文件多次对比、修复复验叠加、月度环比/同比与口径漂移检测。"""
 from decimal import Decimal, InvalidOperation, ROUND_HALF_UP
 import json
 from statistics import mean, pstdev
