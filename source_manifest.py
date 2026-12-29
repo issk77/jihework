@@ -1,4 +1,4 @@
-"""Source provenance and advisory checks, independent of metric verdicts."""
+"""记录每个来源文件的字节数、SHA-256、映射表行数与日期范围，提供长 ID、隐藏行和公式的提示性核查。"""
 from datetime import datetime, timezone
 from hashlib import file_digest
 import re
