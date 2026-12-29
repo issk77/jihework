@@ -1,4 +1,4 @@
-"""Exercise the dashboard's normal API with the supplied workbook."""
+"""借助外部 2026H1 模拟工作簿走完整 HTTP API，检查云模型、下钻、阈值、漂移与 Agent 决策。"""
 
 import argparse
 from collections import Counter
