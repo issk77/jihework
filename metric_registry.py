@@ -1,4 +1,4 @@
-"""Shared metric metadata for workbook recognition and rule extraction."""
+"""载入并校验 `metrics.json`，向识别与规则提取模块提供解析配置、四项内置指标、模板和报表列映射。"""
 
 import json
 import re
