@@ -1,3 +1,4 @@
+// 用本地 ECharts 绘制四张图（月度趋势、品类销量结构、偏差瀑布图、口径漂移热力图）及筛选联动。
 "use strict";
 
 // Only the current report owns charts. The detail table supplies its full filtered selection.
