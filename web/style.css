@@ -1,3 +1,4 @@
+/* 看板样式与 `light-dark()` 深浅主题变量，覆盖表单、表格、图表容器和对话框。 */
 :root {
   color-scheme: light;
   --surface-page: light-dark(#f5f6f9, #10121a); --surface-card: light-dark(#fff, #191d29); --surface-inset: light-dark(#f6f7fa, #222736);
