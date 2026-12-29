@@ -1,4 +1,4 @@
-"""Request-local progress for the threaded dashboard. No background queue or stored payloads."""
+"""为每次请求生成进度凭据，在多线程执行中更新阶段、响应取消，不落盘进度或数据载荷。"""
 from contextlib import contextmanager
 import re
 from threading import Lock, local
