@@ -1,7 +1,4 @@
-"""本地对照 Olist 发布的 Brazilian E-Commerce Public Dataset（CC BY-NC-SA 4.0）。
-https://www.kaggle.com/datasets/olistbr/brazilian-ecommerce
-只读五份 CSV，临时生成工作台输入和带有三处已知偏差的报表。
-"""
+"""用标准库独立汇总 Olist 五份 CSV 的五项指标，对照工作台结果并验证三处人为偏差，全程离线。"""
 import argparse
 from collections import Counter, defaultdict
 from contextlib import contextmanager
