@@ -1,4 +1,4 @@
-"""Reconcile source contributions with confirmed group totals before displaying or exporting them."""
+"""将订单状态、品类、日期等维度贡献与分组重算值对账，并支持导出命中分组的全量来源行。"""
 from collections import defaultdict
 from contextlib import closing
 from decimal import Decimal, ROUND_HALF_UP
