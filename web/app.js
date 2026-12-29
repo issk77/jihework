@@ -352,7 +352,7 @@ function renderCloudAnswer(reply) {
   const lead = first ? first[0].trim() : summary;
   const rest = first ? summary.slice(first[0].length).trim() : "";
   $("#whole-answer").innerHTML =
-    '<header><h3>核心结论</h3><div class="analysis-lead">' + esc(lead) + '</div></header>' +
+    '<header><h3>模型观察（未核实）</h3><div class="analysis-lead">' + esc(lead) + '</div></header>' +
     (rest ? '<details class="analysis-more"><summary>展开其余分析</summary><div>' + esc(rest) + '</div></details>' : "") +
     (findings.length ? '<section class="analysis-findings"><h4>关键发现</h4><ol>' +
       findings.map(item => '<li><strong>' + esc(item.point) + '</strong>' +
@@ -1118,7 +1118,7 @@ function bindAgent(id) {
       output.textContent = (state.source || "Agent") + " 正在后台整理原因，可以继续使用看板。";
       agentPoll = setTimeout(refresh, 1700);
     } else if (state.status === "done") {
-      output.innerHTML = '<p>本次诊断来源 · ' + esc(state.source + usage) + '</p>' +
+      output.innerHTML = '<p>模型原文（未核实） · ' + esc(state.source + usage) + '</p>' +
         state.items.map((item, index) => '<article class="agent-result" data-index="' + index +
         '" data-rejected="' + (item.review?.decision === "驳回") + '"><strong>' + esc(labels[item.metric]) +
         '</strong>' + (item.confidence ? ' <span class="agent-confidence">置信度　' + esc(item.confidence) + '</span>' : '') +
