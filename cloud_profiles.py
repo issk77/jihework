@@ -1,4 +1,4 @@
-"""Per-model credentials protected by the current Windows user's DPAPI."""
+"""用 Windows DPAPI 加密保存各模型配置的 API Key，并管理配置增删改查与连接信息。"""
 
 from contextlib import closing
 import ctypes
