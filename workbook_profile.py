@@ -1,4 +1,4 @@
-"""Summarize the structure and quality of worksheets without metric mappings."""
+"""在映射前统计工作表结构与数据质量（隐藏行、公式占比、月份索引、ID 风险），生成导入概览。"""
 
 from collections import Counter
 from datetime import date, datetime, time, timedelta
