@@ -1,4 +1,4 @@
-"""Group the stored audit evidence for exports and agent review."""
+"""汇总试算命中线索、别名映射与待定位分组，按证据强度排序供导出和 AI 复核使用。"""
 
 from audit import run_definitions
 
