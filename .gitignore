@@ -1,3 +1,4 @@
+# 忽略 `.deps/`、`data/`、`reports/`、`inputs/`、`dist/` 等本机依赖、历史与发行产物。
 __pycache__/
 .deps/
 .tmp/
