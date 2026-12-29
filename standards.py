@@ -1,4 +1,4 @@
-"""Closed business bounds. A boundary never becomes an observed report value."""
+"""读取外部标准值列，生成区间/阈值边界并逐组判定，不把边界值当作实际报表值。"""
 from decimal import Decimal, ROUND_HALF_UP, InvalidOperation
 
 import audit
