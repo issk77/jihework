@@ -1,3 +1,4 @@
+# GitHub Actions 回归：Python/JS 语法检查、离线看板接线、合成工作簿与指标草稿测试。
 name: Verify audit workbench
 
 on:
