@@ -66,8 +66,44 @@ def rounded(value):
     return {value}
 
 
+# Numeric agreement alone cannot establish causation. A workbook has no confirmed causes.
+ASSERTION = re.compile(r"已确认|确定|已核实|已证实|已经确认|已经核实|可以确认|明确由|必然|肯定是|根因是|毫无疑问")
+CAUSE = re.compile(
+    r"(?:根因|原因|成因)(?:就?是|为|在于|[:：])|归因于|源于|缘于|因为|由于|导致|造成|所致|引起|引发|"
+    r"(?:偏差|差额|异常|差异)(?:来自|由|系|是(?![+\-−－\d.]))|(?:已|可以)判定|证实了|"
+    r"\b(?:caused by|due to|because|root cause|resulted in|caused|confirmed)\b", re.I
+)
+
+
+def check_claims(texts, refs=()):
+    confirmed = refs and all(ref["state"] == "已确认" for ref in refs)
+    for text in texts:
+        compact = re.sub(r"\s+", "", text)
+        # Keep the original strict review gate. Workbook observations may explicitly abstain.
+        if not refs:
+            compact = re.sub(r"(?:无法|不能|尚未|不)确定", "", compact)
+        if not confirmed and ASSERTION.search(compact):
+            raise ValueError("未核实：引用的证据未全部达到「已确认」，请去除断言措辞后重试。")
+        for clause in re.split(r"[。！？；;\n]", text):
+            claim = re.sub(r"\s+", "", clause)
+            causal = CAUSE.search(claim) or CAUSE.search(clause)
+            if not causal and not (confirmed and ASSERTION.search(claim)):
+                continue
+            if confirmed:
+                sources = {re.sub(r"\s+", "", s) for ref in refs for field in ("title", "note")
+                           for s in re.split(r"[。！？；;\n]", ref.get(field, "")) if s.strip()}
+                if claim in sources:
+                    continue
+                # A confirmed rule difference may be restated without asserting causation.
+                if not causal:
+                    subject = ASSERTION.sub("", claim, count=1)
+                    if re.sub(r"处理不同$", "差异", subject) in sources:
+                        continue
+            raise ValueError("未核实：原因断言缺少对应的已确认依据，请改为描述观察结果和待核对项。")
+
+
 def reject(raw):
-    raise ValueError(f"引用了输入中不存在的数值：{raw}")
+    raise ValueError(f"未核实：引用了输入中不存在的数值：{raw}")
 
 
 def grouped_clauses(text, examples, buckets):
@@ -81,7 +117,7 @@ def grouped_clauses(text, examples, buckets):
         if pattern:
             for match in re.finditer(pattern, sentence):
                 if match[0] not in buckets:
-                    raise ValueError("引用了当前证据未覆盖的分组。")
+                    raise ValueError("未核实：引用了当前证据未覆盖的分组。")
                 yield current, sentence[start:match.start()]
                 current = match[0]
                 start = match.end()
@@ -217,6 +253,7 @@ class WorkbookNumbers:
             self.add(total, "合计" + unit)
 
     def check(self, texts, merge=None):
+        check_claims(texts)
         checked = []
         for text in texts:
             for raw, value, unit, prefix in citations(text, self.names):
