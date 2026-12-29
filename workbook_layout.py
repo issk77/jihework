@@ -1,4 +1,4 @@
-"""Recognize workbook roles without relying on sheet names or positions."""
+"""按字段签名而非表名识别订单、明细、报表等角色，定位表头行、检测冲突列并做内存上限检查。"""
 
 from datetime import date, datetime
 import re
