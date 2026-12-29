@@ -1,3 +1,4 @@
+// 前端主控：导入预览、分片与映射表单、期间和规则确认、历史、模型设置与 API 请求调度。
 "use strict";
 
 const $ = (selector) => document.querySelector(selector);
