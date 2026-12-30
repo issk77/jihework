@@ -123,6 +123,13 @@ function groupAnalysis(row, compact = false) {
 }
 
 function groupProof(row) {
+  const selected = row.selectedTrial || 0;
+  const alternatives = row.alternatives || [];
+  const current = selected ? alternatives[selected-1] : row;
+  const names = alternatives.length ? [report.metrics[row.metric].group_trials[row.bucket][0],
+    ...alternatives.map(a => a.trial[0])] : [];
+  const picker = names.length ? '<label>查看候选明细<select data-trial>' +
+    names.map((name,i) => option(i,name,i===selected)).join("") + '</select></label>' : "";
   const trials = report.metrics[row.metric].trials || [];
   const items = row.proofs.map(p => {
     const trial = trials.find(t => t.title === p.title);
@@ -131,9 +138,10 @@ function groupProof(row) {
   });
   return `<div class="group-proof"><p>报表位置　${esc(row.cells.join("、") || "无对应单元格")}</p>
     ${row.reason ? "<p>" + esc(plain(row.reason)) + "</p>" : ""}
-    ${groupAnalysis(row)}${distribution(row)}${items.join("")}
+    ${items.join("")}${picker}
+    ${selected ? "" : groupAnalysis(row) + distribution(row)}
     ${row.analysis ? "" : "<p>" + esc(definitions[row.metric].next_check) + "</p>"}
-    ${row.drilldown ? "<h4>" + esc(plain(row.drilldown.measure)) + "</h4>" + drilldownContents(row) : ""}</div>`;
+    ${current.drilldown ? "<h4>" + esc(plain(current.drilldown.measure)) + "</h4>" + drilldownContents({...row, drilldown:current.drilldown}) : picker ? "<p>本候选明细超出展示上限。</p>" : ""}</div>`;
 }
 
 function drilldownContents(row) {
@@ -218,6 +226,14 @@ function bindFilters(rows) {
   const issueCount = report.issues_total ?? report.issues?.length ?? 0;
   const issuesOnly = !report.conclusion.groups && issueCount > 0;
   if (issuesOnly) exportButton.textContent = "导出全部行级问题（" + issueCount + " 项）";
+  body.addEventListener("change", event => {
+    if (!event.target.matches("[data-trial]")) return;
+    const detail = event.target.closest(".drill-row");
+    const row = visible[Number(detail.previousElementSibling.querySelector("[data-proof]").dataset.proof)];
+    row.selectedTrial = Number(event.target.value);
+    detail.cells[0].innerHTML = groupProof(row);
+    detail.querySelector("[data-trial]").focus({preventScroll:true});
+  });
   $("#audit-rows").addEventListener("click", async (event) => {
     const download = event.target.closest("[data-group-export]");
     if (download) {
@@ -227,7 +243,7 @@ function bindFilters(rows) {
       download.disabled = true;
       status.textContent = "正在核对并生成全量行明细…";
       try {
-        const out = await api("/api/group-export", {run_id:report.id, metric:row.metric, bucket:row.bucket, confirm:true});
+        const out = await api("/api/group-export", {run_id:report.id, metric:row.metric, bucket:row.bucket, candidate:row.selectedTrial || 0, confirm:true});
         status.textContent = "本组纳入 " + out.included + " 行，排除 " + out.excluded + " 行。" + (out.note || "") + "已保存至 " + out.path;
       } catch (error) {
         status.textContent = error.message;
@@ -505,7 +521,8 @@ function runContext(result,interactive) {
   return (result.unverifiable || []).map(g=>'<p class="issue">无法复验 · ' +
     (interactive ? '<a href="/#run-' + Number(g.original) + '" target="_blank" rel="noopener">原报告 #' + Number(g.original) + "</a>" : "原报告 #" + Number(g.original)) +
     " · " + esc(labels[g.metric] + " · " + g.bucket + " · " + plain(g.reason)) + "</p>").join("") +
-    Object.entries(result.formats || {}).map(([k,opts])=>"<p>" + esc(k + " 表 · " +
+    (result.quality?.date_formats || []).map(d => "<p>" + esc(d.label) + "</p>").join("") +
+    Object.entries(result.formats || {}).filter(([,opts]) => opts.decimal || opts.date_order).map(([k,opts])=>"<p>" + esc(k + " 表 · " +
       [opts.decimal==="comma"?"逗号小数":opts.decimal?"点号小数":"",opts.date_order==="mdy"?"月日年":opts.date_order?"日月年":""].filter(Boolean).join(" · ")) + "</p>").join("") +
     (state?.mapping ? '<details class="report-extra"><summary>订单状态映射 · ' + esc(state.version.slice(0,12)) + "</summary>" +
       table(["原值","规范值"],Object.entries(state.mapping).map(cells)) +
