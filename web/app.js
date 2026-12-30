@@ -447,6 +447,10 @@ document.addEventListener("click", async (event) => {
   }
 });
 
+function splitStates(value) {
+  return [...new Set(value.split(/[「」“”、,，;；/／\s]+/).filter(Boolean))].sort();
+}
+
 function ruleField(key, value, evidence, source) {
   const {label, options} = fields[key];
   const attrs = 'data-field="' + esc(key) + '"';
@@ -475,6 +479,8 @@ function qualityPanel(q, importing = false) {
       "<p>" + esc(title) + " · 0</p>").join("");
   return '<details class="report-extra quality"' + (importing ? " open" : "") + "><summary>" +
     (importing ? "导入概览" : "源表质量检查") + " · 明细期间 " + q.months.length + " 个月 · " + statuses.length + " 个订单状态</summary>" +
+    (q.date_formats || []).map(d => '<p' + (d.order ? "" : ' class="issue"') + '>' +
+      esc(d.label + (d.affected?.length ? " · 影响 " + d.affected.join("、") : "")) + '</p>').join("") +
     (q.warnings || []).map(w => '<p class="issue">' + esc(w) + '</p>').join("") +
     (q.files?.length ? '<details><summary>源文件清单 · ' + q.files.length + ' 份</summary>' +
       q.files.map(f => '<p><strong>' + esc(f.name) + '</strong> · ' + f.size + ' 字节 · ' + esc(localTime(f.imported)) +
@@ -671,7 +677,8 @@ function showInput(data, useModel, dates) {
   const attention = count + Number(unknown > 0) + (data.quality.warnings?.length || 0);
   $("#advanced").open = attention > 0;
   $("#advanced > summary").textContent = "高级设置" + (attention ? " · " + attention + " 项需核对" : " · 映射、业务时点、标准值、SQL 与排除行");
-  if ($("#advanced-mapping .quality")) $("#advanced-mapping .quality").open = !!data.quality.warnings?.length;
+  if ($("#advanced-mapping .quality")) $("#advanced-mapping .quality").open = !!data.quality.warnings?.length ||
+    data.quality.date_formats?.some(d => !d.order);
   if (supportsProfile) bindProfile(data);
   bindCodes(data.quality);
   if ($("#item-controls")) $("#item-controls").oninput = event => {
@@ -684,11 +691,12 @@ function showInput(data, useModel, dates) {
   $("#strict-evidence").checked = false;
   $("#timing").querySelectorAll("[data-time]").forEach(i => { i.value = ""; });
   const period = data.period;
+  const available = period.available || period.suggested;
   $("#period-panel").innerHTML = "<strong>本次稽核期间 · " + esc(period.source) + "</strong>" +
     '<details id="period-detail"' + (period.detail_only.length || period.report_only.length ? " open" : "") + '><summary>查看各指标和报表覆盖的月份</summary>' +
     [["明细", period.detail], ["报表", period.report], ["仅明细有", period.detail_only], ["仅报表有", period.report_only]]
       .map(([title, list]) => "<p>" + title + "　" + esc(list.join("、") || "无") + "</p>").join("") +
-    '</details><div class="month-list">' + period.suggested.map(month =>
+    '</details><div class="month-list">' + available.map(month =>
       '<label class="check"><input type="checkbox" data-month value="' + esc(month) + '" checked>' + esc(month) + "</label>").join("") +
     '</div><label class="check"><input type="checkbox" id="period-ok">已确认所选月份，范围外的明细月份不参与重算</label>';
   $("#period-panel").onchange = event => { if (event.target.matches("[data-month]")) $("#period-ok").checked = false; };
@@ -725,7 +733,7 @@ function showInput(data, useModel, dates) {
       if (!box) return;
       const evidence = data.extracted[row.dataset.metric][control.dataset.field];
       const value = fields[control.dataset.field].type === "list" ?
-        control.value.split(/[、,，]/).map(v=>v.trim()).filter(Boolean) : control.value.trim() || null;
+        splitStates(control.value) : control.value.trim() || null;
       box.disabled = evidence.state === "已识别" && JSON.stringify(value) === JSON.stringify(evidence.value);
       box.closest("label").hidden = box.disabled || $("#strict-evidence").checked;
     }
@@ -771,7 +779,41 @@ function showInput(data, useModel, dates) {
     unavailable.insertAdjacentHTML("afterbegin", "<summary>缺少数据，暂不可选 · " + unavailable.childElementCount + " 项指标</summary>");
     $("#rule-list").append(unavailable);
   }
+  function checkStates(changed) {
+    const key = value => value.normalize("NFKC").trim().toLowerCase();
+    const mapping = new Map($("#state-map").value.split(/\r?\n/).map(line => line.split("="))
+      .filter(parts => parts.length === 2 && parts[1].trim()).map(([a,b]) => [key(a),b.trim()]));
+    const counts = new Map();
+    for (const [raw, n] of Object.entries(data.quality.statuses)) {
+      const state = mapping.get(key(raw)) || raw;
+      counts.set(state, (counts.get(state) || 0) + n);
+    }
+    for (const input of $("#rule-list").querySelectorAll('[data-field="states"]')) {
+      if (changed && input !== changed) continue;
+      const row = input.closest(".rule");
+      let warning = row.querySelector(".state-warning");
+      if (!warning) {
+        warning = document.createElement("p");
+        warning.className = "issue state-warning";
+        warning.setAttribute("role","alert");
+        row.querySelector(".rule-head").after(warning);
+      }
+      const states = splitStates(input.value);
+      const missing = states.filter(state => !counts.has(state));
+      warning.hidden = !missing.length;
+      warning.replaceChildren();
+      if (!missing.length) continue;
+      const actual = [...counts].map(([s,n]) => s + "（" + n + " 行）").join("，") || "无记录";
+      const message = "状态 " + missing.join("、") + " 在明细中不存在，明细实际状态为：" + actual + "。" +
+        (mapping.size ? "已按状态映射统计。" : "") + (missing.length === states.length ? "当前条件将筛空订单。" : "");
+      warning.innerHTML = '<span>' + esc(message) + '</span><label class="check">' +
+        '<input type="checkbox" data-confirm-missing>我确认，仍按以上状态运行</label>';
+    }
+  }
+  checkStates();
+  $("#rule-list").oninput = e => { if (e.target.matches('[data-field="states"]')) checkStates(e.target); };
   $("#state-map").oninput = () => {
+    checkStates();
     for (const field of $("#rule-list").querySelectorAll('[data-field="states"]')) {
       const row = field.closest(".rule");
       const check = row.querySelector('[data-confirm="states"]');
@@ -799,10 +841,11 @@ function showInput(data, useModel, dates) {
         (metric === "units" ? " · 品类报表没有月份列" : " · 仅明细 " + (missing.join("、") || "无") + " · 仅报表 " + (extra.join("、") || "无"))) + "</p>";
     });
     $("#metric-periods").innerHTML = entries.join("");
-    const suggested = period.suggested.filter(m => !months.size || months.has(m)).join(",");
+    if (!Object.keys(chosen).length) period.suggested.forEach(m => months.add(m));
+    const suggested = available.filter(m => months.has(m)).join(",");
     // 切换同一期间的指标时保留手选月份，不重复要求确认。
     if (suggested !== suggestedMonths) {
-      $("#period-panel").querySelectorAll("[data-month]").forEach(el=>{ el.checked = !months.size || months.has(el.value); });
+      $("#period-panel").querySelectorAll("[data-month]").forEach(el=>{ el.checked = months.has(el.value); });
       $("#period-ok").checked = false;
       suggestedMonths = suggested;
     }
@@ -825,6 +868,7 @@ function updateProgress() {
   const selected = [...document.querySelectorAll(".approved:checked")];
   const pending = selected.reduce((n, el) => n + el.closest(".rule").querySelectorAll("[data-confirm]:enabled:not(:checked)").length, 0);
   const waiting = imported.mapping_changed?.length ? "请先核对映射" : !selected.length ? "请选择指标" : !$("#period-ok").checked || !selectedMonths().length ? "请确认月份" :
+    selected.some(el => el.closest(".rule").querySelector("[data-confirm-missing]:not(:checked)")) ? "请核对不存在的状态" :
     pending && !$("#strict-evidence").checked ? "还有 " + pending + " 项待确认" : "";
   $("#input-section .steps [aria-current]")?.removeAttribute("aria-current");
   $("#input-section .steps li:nth-child(" + (waiting ? 2 : 3) + ")").setAttribute("aria-current","step");
@@ -926,9 +970,12 @@ function mappingForm(data) {
         (role.id === "09" ? "" : '<div class="rule-fields"><label>文本数字<select class="map-decimal">' +
           option("", "按默认配置") + option("dot","小数点为 .（1,234.56）",selection?.decimal==="dot") +
           option("comma","小数点为 ,（1.234,56）",selection?.decimal==="comma") +
-          '</select></label><label>斜杠日期<select class="map-date">' + option("","按默认配置") +
-          option("dmy","日/月/年",selection?.date_order==="dmy") + option("mdy","月/日/年",selection?.date_order==="mdy") +
-          "</select></label></div>") + '<details class="map-fields"><summary>列映射</summary><div class="rule-fields"></div></details></section>';
+          '</select></label>' + (data.quality.date_formats || []).filter(d => d.role === role.id).map(d => {
+            const order = selection?.date_orders?.[d.field] || selection?.date_order;
+            return '<label>' + esc(d.field) + ' · 斜杠日期<select class="map-date" data-date="' + esc(d.field) + '">' +
+              option("", d.order ? "自动推断" : "待确认，未解析") + option("dmy","D/M 日/月/年",order==="dmy") +
+              option("mdy","M/D 月/日/年",order==="mdy") + "</select></label>";
+          }).join("") + "</div>") + '<details class="map-fields"><summary>列映射</summary><div class="rule-fields"></div></details></section>';
     }).join("") + '</div><div class="actions"><label class="check"><input type="checkbox" id="save-plan">保存供换月复用</label><button type="button" id="map-apply">确认并应用映射</button></div>' +
     '<p class="form-error" id="map-error" role="alert"></p></details>';
 }
@@ -1016,9 +1063,10 @@ function bindMapping(data) {
       const fields = Object.fromEntries([...section.querySelectorAll("[data-column]")].filter((field) => field.value)
         .map((field) => [field.dataset.column, Number(field.value)]));
       const decimal = section.querySelector(".map-decimal")?.value;
-      const date_order = section.querySelector(".map-date")?.value;
+      const date_orders = Object.fromEntries([...section.querySelectorAll(".map-date")]
+        .filter(el => el.value && fields[el.dataset.date]).map(el => [el.dataset.date, el.value]));
       const shards = [...section.querySelectorAll("[data-shard]:checked")].map(box=>box.value);
-      mapping[section.dataset.role] = sheet ? {sheet, header, fields, ...(shards.length ? {shards}:{}), ...(decimal ? {decimal}:{}), ...(date_order ? {date_order}:{})} : null;
+      mapping[section.dataset.role] = sheet ? {sheet, header, fields, ...(shards.length ? {shards}:{}), ...(decimal ? {decimal}:{}), ...(Object.keys(date_orders).length ? {date_orders}:{})} : null;
     }
     const useModel = imported.model;
     const originalCloud = cloudConfig;
@@ -1045,7 +1093,7 @@ function ruleValues(row) {
     const key = input.dataset.field;
     const value = input.value.trim();
     if (fields[key].type === "boolean") values[key] = value === "" ? null : value === "true";
-    else if (fields[key].type === "list") values[key] = value.split(/[、,，]/).map((part) => part.trim()).filter(Boolean);
+    else if (fields[key].type === "list") values[key] = splitStates(value);
     else values[key] = value || null;
   }
   return values;
@@ -1217,17 +1265,33 @@ function issueTable(items, choosing = false, sample = false) {
   const headers = ["级别", "工作表", "单元格", "字段", "原值", "问题", "建议动作", choosing ? "选择排除" : "已排除"];
   if (sample) headers.pop();
   return table(headers, items.map((i, index) => {
-    const row = cells([plain(i.severity), i.sheet, i.cell, i.field, i.raw ?? "（空）", plain(i.problem), plain(i.action)]);
+    const examples = i.examples || [i];
+    const sheets = [...new Set(examples.map(x => x.sheet))];
+    const positions = examples.map(x => (sheets.length > 1 ? x.sheet + "!" : "") + x.cell);
+    const grouped = i.count > 1;
+    const statusWarning = !sample && i.severity === "警告" && i.field === "订单状态";
+    const problem = plain(i.problem) + (statusWarning ? " · 影响 " + (i.count || 1) + " 行" : "");
+    const location = grouped && sheets.length === 1 ? "示例行 " + examples.map(x => x.row).join("、") : positions.join("、");
+    const row = cells([plain(i.severity), sheets.join("、"), location,
+      i.field, i.raw ?? "（空）", problem, plain(i.action)]);
     if (sample) return row;
-    const choice = choosing ? '<input type="checkbox" aria-label="排除 ' + esc(i.sheet + "!" + i.cell) +
-      '" data-issue="' + index + '">' : i.isolated ? "是" : "否";
+    const choice = choosing ? examples.map((x,n) => '<label><input type="checkbox" aria-label="排除 ' +
+      esc(x.sheet + "!" + x.cell) + '" data-issue="' + index + '" data-example="' + n + '">' +
+      (grouped ? esc(positions[n]) : "") + "</label>").join(" ") :
+      grouped ? i.isolated_count + " 行" : i.isolated ? "是" : "否";
     return row.slice(0, -5) + "<td>" + choice + "</td></tr>";
   }));
 }
 
+function issueCountNote(total, displayed, shown) {
+  const grouped = displayed < total ? "原始问题 " + total + " 项，状态警告按类型和状态值合并后共 " + displayed + " 项，每组最多列 3 个示例。" : "";
+  const limited = displayed > shown ? "仅展示前 " + shown + " 项。" : "";
+  return grouped || limited ? "<p>" + grouped + limited + "完整逐行记录见筛查 Excel。</p>" : "";
+}
+
 async function confirmIssues(payload, consent = {}) {
   const {path, mapping, document: note, version, mode, rules, months, confirmed_fields, strict_evidence} = payload;
-  const {issues,group_rows,group_row_ids,total,baseline_cached} = await api("/api/issues", {standard:payload.standard, thresholds:payload.thresholds, baseline_profile_id:payload.baseline_profile_id, timing:payload.timing, preview_digest:payload.preview_digest, state_mapping:payload.state_mapping, gmv_unit:payload.gmv_unit, item_policy:payload.item_policy, path, mapping, document: note, version, mode, rules, months, confirmed_fields, strict_evidence});
+  const {issues,group_rows,group_row_ids,total,issues_display_total,baseline_cached} = await api("/api/issues", {confirmed_missing_states:payload.confirmed_missing_states, standard:payload.standard, thresholds:payload.thresholds, baseline_profile_id:payload.baseline_profile_id, timing:payload.timing, preview_digest:payload.preview_digest, state_mapping:payload.state_mapping, gmv_unit:payload.gmv_unit, item_policy:payload.item_policy, path, mapping, document: note, version, mode, rules, months, confirmed_fields, strict_evidence});
   if (payload.baseline_profile_id) {
     payload.baseline_cache_only = baseline_cached;
     if (!baseline_cached && !consent.approved) {
@@ -1246,13 +1310,14 @@ async function confirmIssues(payload, consent = {}) {
   $("#issue-options").innerHTML = names.map((key, j) =>
     '<label class="check"><input type="checkbox" data-group="' + j + '">' +
     esc(plain(key)) + "（" + group_rows[key] + " 行）</label>").join("");
-  $("#issue-table").innerHTML = (total > issues.length ? "<p>共 " + total + " 项，仅展示前 " + issues.length +
-    " 项，逐行勾选仅限表内。整类排除覆盖该条件的全部行。请先保留全部行运行一次，导出筛查 Excel 查看「行级问题」页。所有指标都算不了时，点击「导出全部行级问题」。</p>" : "") + issueTable(issues, true);
+  $("#issue-table").innerHTML = issueCountNote(total, issues_display_total ?? total, issues.length) +
+    (issues_display_total || total > issues.length ? "<p>逐行勾选只排除所选单元格所在行。整类排除覆盖该条件下所有状态及行。</p>" : "") + issueTable(issues, true);
   const button = $("#isolate");
   button.disabled = true;
   button.textContent = "排除这些行并继续";
   dialog.onchange = ({target}) => {
-    const i = issues[target.dataset.issue];
+    const item = issues[target.dataset.issue];
+    const i = item?.examples?.[target.dataset.example] || item;
     const key = i ? i.condition + " · " + i.cell : names[target.dataset.group];
     if (target.checked) selected.add(key);
     else selected.delete(key);
@@ -1289,7 +1354,7 @@ function issueSummary(result, total) {
     " 行，结果仅代表保留行。条件为" + esc(s.conditions.join("、")) + "。影响字段为" +
     esc(s.fields.join("、")) + "。</p>" : "";
   return notice + '<details class="report-extra"><summary>行级问题 · ' + total +
-    " 项" + (s.count ? "" : " · 未排除行") + "</summary>" + (total > visible.length ? "<p>仅展示前 200 项，完整清单见筛查 Excel。</p>" : "") + issueTable(visible) + "</details>";
+    " 项" + (s.count ? "" : " · 未排除行") + "</summary>" + issueCountNote(total, result.issues_display_total ?? total, visible.length) + issueTable(visible) + "</details>";
 }
 
 function baselineSource(source) {
@@ -1768,7 +1833,7 @@ async function executeBatch(payload, batch, action, baselinePaths) {
           continue;
         }
         const mapping = Object.fromEntries(data.roles.map(r => [r.id, data.layout[r.id] || null]));
-        current = {...payload, ...file, version:data.version, months:data.months, mapping, isolate:[]};
+        current = {...payload, ...file, version:data.version, months:data.months, mapping, isolate:[], confirmed_missing_states:{}};
         current.field_sources = Object.fromEntries(Object.entries(payload.field_sources).map(([key, sources]) =>
           [key, Object.fromEntries(Object.keys(sources).map(field => [field, "手动填写"]))]));
       }
@@ -1833,6 +1898,7 @@ async function executeAudit(action) {
   const button = $("#run");
   const rules = rulesFromForm();
   const errorBox = $("#run-error");
+  const confirmed_missing_states = {};
   const months = selectedMonths(), confirmed_fields = {}, strict_evidence = $("#strict-evidence").checked;
   if (!months.length || !$("#period-ok").checked) {
     errorBox.textContent = "请勾选月份并确认本次稽核期间。";
@@ -1848,6 +1914,15 @@ async function executeAudit(action) {
     const metric = rule.dataset.metric;
     const checks = [...rule.querySelectorAll("[data-confirm]:not(:disabled)")];
     if (checks.length && strict_evidence) continue;
+    const missing = rule.querySelector("[data-confirm-missing]");
+    if (missing && !missing.checked) {
+      errorBox.textContent = activeLabels[metric] + " · " + rule.querySelector(".state-warning span").textContent +
+        "请修改状态或勾选「我确认」后继续。";
+      reveal(missing);
+      missing.focus();
+      return;
+    }
+    if (missing) confirmed_missing_states[metric] = rules[metric].states;
     confirmed_fields[metric] = {};
     for (const input of checks) {
       const field = input.dataset.confirm;
@@ -1903,7 +1978,7 @@ async function executeAudit(action) {
     }
     const timing = Object.fromEntries([...document.querySelectorAll("[data-time]")].map(i => [i.dataset.time, i.value]));
     const payload = {path: imported.path, preview_digest: imported.preview_digest, document: imported.document, version: imported.version,
-      model: action === "run" && !useBaseline && imported.model, months, timing, refund_threshold:$("#refund-threshold").valueAsNumber, confirmed_fields, strict_evidence,
+      model: action === "run" && !useBaseline && imported.model, months, timing, refund_threshold:$("#refund-threshold").valueAsNumber, confirmed_fields, confirmed_missing_states, strict_evidence,
       baseline_type, snapshot_id:Number($("#snapshot-id").value), mode: exporting || (preview && useCloud) ? "source" : "excel",
       rules, baseline_path: baselinePaths[0] || null, top_n: $("#top-n").valueAsNumber};
     if (["external","snapshot"].includes(baseline_type)) {
