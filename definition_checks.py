@@ -38,6 +38,17 @@ def supplement(workbook, text, definitions):
     workbook["documents"].update(parts)
 
 
+STATE_LIST = re.compile(
+    r"状态(?:仅含|仅限|为|包括|只含|仅包含)\s*[：:]?\s*"
+    r"([「“][^」”]+[」”](?:[、,，;；/／\s]+[「“][^」”]+[」”])*"
+    r"|[\w-]+(?:[、,，;；/／\s]+(?!(?:按|以|不|去重|仅计|扣除|含运费|每月|订单号))[\w-]+)*)"
+)
+
+
+def split_states(text):
+    return sorted({s for s in re.split(r"[「」“”、,，;；/／\s]+", text) if s})
+
+
 def extract(metric, proof, document):
     """Competing statements are surfaced for review, never decided by match order."""
     if not DEFINITIONS[metric]["rule_fields"]:
@@ -53,22 +64,23 @@ def extract(metric, proof, document):
                 item["cell"] += "、" + source["cell"]
 
     for name, source in proof.items():
-        for phrase in re.split(r"[。；;\n]|，(?=现行|现按|当前|曾按|历史|旧版)", source["text"]):
+        text = source["text"]
+        if name in ("有效订单数", document) and "states" in DEFINITIONS[metric]["rule_fields"]:
+            # Preserve semicolons inside lists before splitting the other clauses.
+            for clause in re.split(r"[。\n]", text):
+                for match in STATE_LIST.finditer(clause):
+                    prefix = re.split(r"[；;，,]", clause[:match.start()])[-1]
+                    if re.search(r"废止|早期版本|旧版|历史口径|曾按|待确认|待补充|未明确", prefix + match[0]):
+                        continue
+                    if states := split_states(match[1]):
+                        record("states", states, source, match[0])
+        for phrase in re.split(r"[。；;\n]|，(?=现行|现按|当前|曾按|历史|旧版)", text):
             phrase = phrase.strip()
             if not phrase or re.search(r"废止|早期版本|旧版|历史口径|曾按|待确认|待补充|未明确", phrase):
                 continue
             if name in ("月份归属", document) and metric != "conversion":
                 for date in re.findall(r"(?<!不)(?:按|以)\s*[「“]?(下单时间|支付时间)", phrase):
                     record("time_field", date, source, phrase)
-            if name == "有效订单数":
-                match = re.search(r"状态(?:仅含|仅限|为|包括|只含|仅包含)\s*[：:]?\s*([^，,。；]+)", phrase)
-                if match:
-                    state_text = match[1].strip()
-                    states = re.findall(r"[「“]([^」”]+)[」”]", state_text)
-                    if not states and re.fullmatch(r"[\w-]+(?:、[\w-]+)+", state_text):
-                        states = state_text.split("、")
-                    if states:
-                        record("states", sorted(set(states)), source, phrase)
             if name == document or name == "有效订单数":
                 if re.search(r"不去重|不做去重|按订单行计数", phrase):
                     record("deduplicate", False, source, phrase)
