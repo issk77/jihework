@@ -263,6 +263,12 @@ def resolve(catalog, fields_by_role, override=None, read_header=None):
                                  + header_difference(row_headers, other) + "。请统一表头及列顺序。")
         if shards:
             result[role]["shards"] = shards
+        if "date_orders" in item:
+            orders = item["date_orders"]
+            if (not isinstance(orders, dict) or orders.keys() - fields.keys()
+                    or any(value not in ("mdy", "dmy") for value in orders.values())):
+                raise ValueError(f"{LABELS[role]} 的列日期格式无效。")
+            result[role]["date_orders"] = orders
         for key, options in (("decimal", ("dot", "comma")), ("date_order", ("dmy", "mdy"))):
             if key in item:
                 if item[key] not in options:
@@ -319,6 +325,25 @@ def mapped_rows(sheet, item, digest=None, prior=(0, 0)):
     return rows
 
 
+SLASH_DATE = re.compile(r"(\d{1,2})/(\d{1,2})/(\d{4})(?:[ T](\d{1,2}:\d{2}(?::\d{2}(?:\.\d+)?)?))?")
+
+
+def slash_date(value):
+    if isinstance(value, str) and ("/" in value or "／" in value):
+        return SLASH_DATE.fullmatch(unicodedata.normalize("NFKC", value).strip())
+
+
+def parse_slash(match, order):
+    a, b, year = map(int, match.group(1, 2, 3))
+    month, day = (a, b) if order == "mdy" else (b, a)
+    stamp = date(year, month, day).isoformat()
+    if match[4]:
+        clock = match[4].split(":")
+        clock[0] = clock[0].zfill(2)
+        stamp = datetime.fromisoformat(stamp + " " + ":".join(clock)).isoformat(" ")
+    return stamp
+
+
 def canonical_date(value, month_only=False, date_order=None):
     if isinstance(value, (date, datetime)):
         return value.strftime("%Y-%m") if month_only else value.isoformat(sep=" ") if isinstance(value, datetime) else value.isoformat()
@@ -342,8 +367,14 @@ def canonical_date(value, month_only=False, date_order=None):
     # A compact date must have all eight digits. strptime alone accepts shorter strings.
     candidates = set()
     formats = PARSING["date_formats"]
-    if date_order and re.fullmatch(r"\d{1,2}/\d{1,2}/\d{4}", text):
-        formats = ["%d/%m/%Y" if date_order == "dmy" else "%m/%d/%Y"]
+    if match := SLASH_DATE.fullmatch(text):
+        if date_order not in ("mdy", "dmy"):
+            return str(value)
+        try:
+            stamp = parse_slash(match, date_order)
+        except ValueError:
+            return str(value)
+        return stamp[:7] if month_only else stamp
     for fmt in formats:
         if fmt == "%Y%m%d" and not re.fullmatch(r"\d{8}", text):
             continue
