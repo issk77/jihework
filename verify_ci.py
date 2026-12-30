@@ -228,6 +228,31 @@ def verify_isolation(base, folder):
         assert export["行级问题"].max_row == 7 + 212
 
 
+    # A second warning type after 200 repeated statuses must still be visible.
+    with closing(Workbook()) as book:
+        book.active.append(["订单编号", "交易状态", "下单日期", "商品总额", "运费"])
+        book.active.append(["A", "已支付", "2026-01-01", 10, "待定"])
+        for n in range(205):
+            book.active.append([str(n), "Pending" if n < 201 else "Held", "2026-01-02", 1, 0])
+        report = book.create_sheet("月报")
+        report.append(["月份", "GMV"])
+        report.append(["2026-01", 10])
+        book.save(path)
+    payload["version"] = verify.fetch(base, "/api/import", {"path": str(path)})["version"]
+    preview = verify.fetch(base, "/api/issues", payload)
+    assert preview["total"] == 206 and preview["issues_display_total"] == len(preview["issues"]) == 3
+    pending, held, freight = preview["issues"]
+    assert (pending["raw"], pending["count"], held["raw"], held["count"], freight["cell"]) == ("Pending", 201, "Held", 4, "E2")
+    assert [x["row"] for x in pending["examples"]] == [3, 4, 5]
+    assert len({x["row_id"] for x in pending["examples"]}) == 3
+    run = verify.fetch(base, "/api/run", {**payload, "isolate": [pending["condition"] + " · B4"]})
+    assert run["issues_total"] == 206 and run["isolation"]["count"] == 1
+    assert run["issues"][0]["isolated_count"] == 1
+    assert "行级问题 · 共 206 项" in report_md.render(run) and "状态不在已知清单 | 205" in report_md.render(run)
+    assert verify.fetch(base, f'/api/history/{run["id"]}?view=report')["issues"] == run["issues"]
+    assert len(verify.fetch(base, f'/api/history/{run["id"]}')["issues"]) == 206
+
+
 def scope_fixture(path, other_state="已取消", unit="GBP"):
     with closing(Workbook()) as book:
         orders = book.active
@@ -400,6 +425,18 @@ def verify_scope(base, folder, run_store):
         else:
             raise AssertionError("未确认仍可运行")
 
+    aux = folder / "aux.xlsx"
+    scope_fixture(aux)
+    with closing(load_workbook(aux)) as wb:
+        wb["交易"]["E1"] = "支付时间"
+        wb["交易"]["E2"] = "2026-03-01"
+        wb.save(aux)
+    preview = call("import", {"path": str(aux)})
+    assert preview["months"] == ["2026-01", "2026-02"]
+    assert "支付时间（2026-03）" in preview["quality"]["auxiliary_warning"]
+    assert "2026-03" in preview["period"]["available"]
+    by_payment = call("import", {"path": str(aux), "document": "月份归属：按支付时间归月。"})
+    assert by_payment["months"] == ["2026-01", "2026-03"]
     path = folder / "scope.xlsx"
     other = folder / "renamed.xlsx"
     scope_fixture(path)
@@ -1013,6 +1050,29 @@ def verify_confirmations(base, folder):
     assert audit.layout.split_unit("成交金额(净额)") == ("成交金额(净额)", "")
     assert audit.layout.split_unit("成交金额(NET)") == ("成交金额(NET)", "")
     verify_formats.make_case(path, amount=1234.56)
+    typo = "GMV：按下单时间归属；状态仅含「Shippedd」；不扣退款。"
+    opened = call("import", {"document": typo})
+    wrong = {"gmv": opened["rules"]["gmv"]}
+    request = {"months": opened["months"], "version": opened["version"], "rules": wrong,
+               "confirmed_fields": wrong, "mode": "excel", "baseline_type": "history", "document": typo}
+    rejected(request, "状态 Shippedd 在明细中不存在，明细实际状态为：已支付（1 行）")
+    confirmed = {"gmv": ["Shippedd"]}
+    allowed = call("run", {**request, "confirmed_missing_states": confirmed})
+    assert any("Shippedd" in w for w in allowed["quality"]["warnings"])
+    changed = {"gmv": {**verify_formats.RULE, "states": ["已支付", "Shippedd"]}}
+    rejected({**request, "rules": changed, "confirmed_fields": changed, "confirmed_missing_states": confirmed}, "Shippedd")
+    corrected = call("run", {**request, "rules": rules, "confirmed_fields": rules})
+    assert not any("不存在" in w for w in corrected["quality"]["warnings"])
+    assert corrected["metrics"]["gmv"]["rows"][0]["status"] == "通过"
+    mapped = call("run", {**request, "state_mapping": {"已支付": "Shippedd"}})
+    assert mapped["metrics"]["gmv"]["rows"][0]["status"] == "通过"
+
+    for separator in ("、", ",", "，", ";", "；", "/", " "):
+        for quoted in (True, False):
+            states = separator.join(["COMPLETE", "CLOSED"])
+            text = f"「{states}」" if quoted else states
+            opened = call("import", {"document": f"有效订单数：状态仅限{text}，按订单号去重。"})
+            assert all(opened["rules"][key]["states"] == ["CLOSED", "COMPLETE"] for key in ("gmv", "orders", "units"))
     note = "GMV：按下单时间归属；状态仅含「已支付」；不扣退款。"
     opened = call("import", {"document":note})
     assert opened["extracted"]["gmv"]["refund_cutoff"]["state"] == "已识别"
@@ -1148,6 +1208,7 @@ def verify_report_outputs():
     metric["rows"].extend(audit.compare({"2026-02": 0.1}, {}, 6))
     card = audit_summary.conclusion(run)
     assert card["status"] == "存在阻断" and card["stopped"] == 1 and "2026-02" in card["actions"][0]
+    assert card["actions"][0].index("转化率") < card["actions"][0].index("2026-02")
     assert sorted(metric["rows"], key=audit_summary.row_priority)[0]["status"] == "报表缺行"
     run["metrics"]["conversion"] = {"blocked": "口径未确认"}
     card = audit_summary.conclusion(run)
@@ -1324,6 +1385,68 @@ def verify_persistent_standards(folder):
 
 
 def verify_distribution(base, folder):
+    # A failed all-state scan must not suppress checks on a subset that still contains bad rows.
+    dirty = folder / "trial-states.xlsx"
+    scope_fixture(dirty)
+    with closing(load_workbook(dirty)) as wb:
+        wb["交易"]["D3"] = "错误金额"
+        wb["交易"].append(["D", "已完成", "2026-01-08", 30])
+        wb.save(dirty)
+    book = audit.select_period(audit.load_input(str(dirty)), ["2026-01"])
+    trials = audit.run_audit(book, {"gmv": verify_formats.RULE}, "excel")["metrics"]["gmv"]["trials"]
+    by_title = {t["title"]: t for t in trials}
+    assert "D3" in by_title["全部状态"]["skipped"]
+    assert "D3" in by_title["已确认状态+已取消 / 排除状态「已完成」"]["skipped"]
+    assert "skipped" not in by_title["已确认状态+已完成 / 排除状态「已取消」"]
+
+    with closing(load_workbook(dirty)) as wb:
+        wb["交易"]["D3"] = 15
+        wb.save(dirty)
+    book = audit.select_period(audit.load_input(str(dirty)), ["2026-01"])
+    with patch.object(audit, "source_value_problem", wraps=audit.source_value_problem) as validate:
+        trials = audit.run_audit(book, {"gmv": verify_formats.RULE}, "excel")["metrics"]["gmv"]["trials"]
+    assert len([t for t in trials if "状态" in t["title"] and "skipped" not in t]) == 4
+    assert validate.call_count == 1
+
+    lines = folder / "count-lines.xlsx"
+    scope_fixture(lines)
+    with closing(load_workbook(lines)) as wb:
+        wb["明细"].append(["A", "食品", 15])
+        wb["明细"].append(["A", "食品", 1])
+        wb["月报"]["C2"] = 3
+        wb.save(lines)
+    book = audit.select_period(audit.load_input(str(lines)), ["2026-01"])
+    run = audit.run_audit(book, {"orders": audit.proposals(book)["orders"]}, "excel")
+    result = run["metrics"]["orders"]
+    hit = next(t for t in result["trials"] if t["title"] == "按明细行计数")
+    assert hit["matched"] == ["2026-01"] and hit["reductions"] == {"2026-01": "2"}
+    assert next(t for t in result["trials"] if t["title"] == "按订单行计数")["reductions"] == {"2026-01": "0"}
+    row, = result["rows"]
+    assert row["drilldown"]["items"] == [{"id": "A", "value": 2}]
+    assert row["distribution"]["trial"] == hit["title"]
+    assert "3 行明细、1 个订单" in audit_summary.conclusion(run)["highlights"][0]["cause"]
+
+    tie = folder / "tie.xlsx"
+    scope_fixture(tie)
+    with closing(load_workbook(tie)) as wb:
+        wb["交易"]["E1"] = "支付时间"
+        wb["交易"]["E2"] = "2026-01-15"
+        wb["交易"]["E4"] = "2026-01-31"
+        wb.save(tie)
+    book = audit.select_period(audit.load_input(str(tie)), ["2026-01"])
+    run = audit.run_audit(book, {"orders": audit.proposals(book)["orders"]}, "excel")
+    result = run["metrics"]["orders"]
+    row, = result["rows"]
+    assert row["drilldown"]["items"] == [{"id": "B", "value": 1}]
+    other, = row["alternatives"]
+    assert other["trial"][0] == "按支付月归属"
+    assert other["drilldown"]["items"] == [{"id": "C", "value": 1}]
+    assert "多个可能原因都能复现，需人工区分" in row["reason"]
+    card = audit_summary.conclusion(run)
+    for text in (card["highlights"][0]["cause"], card["actions"][0]):
+        assert text.index("已取消") < text.index("按支付月归属")
+    assert "跨月" in card["highlights"][0]["advice"]
+
     def call(route, data=None):
         return verify.fetch(base, "/api/" + route, data)
 
