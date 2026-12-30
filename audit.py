@@ -108,7 +108,7 @@ def numeric(value, decimal=None):
 
 def numeric_source(field, value, declared_type, item=None):
     if field in DATE_FIELDS:
-        return layout.canonical_date(value, date_order=(item or {}).get("date_order"))
+        return layout.canonical_date(value, date_order=(item or {}).get("date_orders", {}).get(field, (item or {}).get("date_order")))
     if declared_type != "TEXT":
         return numeric(value, (item or {}).get("decimal"))
     if field.endswith("_id") and value is not None:
@@ -144,35 +144,82 @@ def cell_info(item, index, field, raw, problem):
             "raw": normalize(raw), "problem": problem}
 
 
-def format_risk(risks, role, item, index, field, value, is_date=False):
-    if not isinstance(value, str):
+def infer_dates(book, item, role, rows, risks, records):
+    fields = [k for k in item["fields"] if k in DATE_FIELDS or k == "月份"]
+    if not fields:
+        return item
+
+    def samples():
+        yield from rows
+        # Shards share one logical column. Read subsequent shards only for date evidence.
+        for name in item.get("shards", []):
+            sheet = book[name]
+            sheet.reset_dimensions()
+            cols = {k: item["fields"][k] for k in fields}
+            for i, values in enumerate(sheet.iter_rows(min_row=item["header"] + 1, max_col=max(cols.values()),
+                                                        values_only=True), item["header"] + 1):
+                yield (name, i), {k: values[n-1] for k, n in cols.items() if n <= len(values)}
+
+    evidence = {}
+    for seq, (index, row) in enumerate(samples()):
+        if seq % 4096 == 0:
+            operations.check()
+        for field in fields:
+            value = row.get(field)
+            if not (match := layout.slash_date(value)):
+                continue
+            _, _, counts = evidence.setdefault(field, (index, value, Counter()))
+            order = "dmy" if int(match[1]) > 12 else "mdy" if int(match[2]) > 12 else None
+            if order:
+                try:
+                    layout.parse_slash(match, order)
+                except ValueError:
+                    continue
+                counts[order] += 1
+    orders = {}
+    for field, (index, value, counts) in evidence.items():
+        order = item.get("date_orders", {}).get(field, item.get("date_order"))
+        if order:
+            reason = "映射中已指定"
+        elif len(counts) == 1:
+            order = next(iter(counts))
+            reason = f"{counts[order]} 行有效日期的{'第一' if order == 'dmy' else '第二'}段大于 12"
+        else:
+            reason = "同列存在两种相反的月日顺序" if counts else "没有可区分月日的有效日期"
+            if risks is not None:
+                risks.setdefault(role, {})[field] = {
+                    **cell_info(item, index, field, value, "格式有歧义"), "option": "date_order"}
+        orders[field] = order
+        label = {"mdy": "M/D（月/日/年）", "dmy": "D/M（日/月/年）", None: "格式待确认，斜杠日期未解析"}[order]
+        records.append({"role": role, "field": field, "order": order, "reason": reason,
+                        "label": f"{layout.LABELS[role]} · {field} · {label} · {reason}"})
+    return {**item, "date_orders": orders}
+
+
+def format_risk(risks, role, item, index, field, value):
+    if not isinstance(value, str) or not PARSING["european_decimal"] or not re.search(
+            r"(?<![\d.,])\d{1,3}[.,，]\d{3}(?![\d.,])", value):
         return
-    if is_date:
-        match = re.fullmatch(r"(\d{1,2})/(\d{1,2})/\d{4}", value.strip())
-        if (not match or not 1 <= int(match[1]) <= 12 or not 1 <= int(match[2]) <= 12
-                or int(match[1]) == int(match[2])):
-            return
-        key = "date_order"
-    else:
-        if not PARSING["european_decimal"] or not re.search(r"(?<![\d.,])\d{1,3}[.,，]\d{3}(?![\d.,])", value):
-            return
-        key = "decimal"
+    key = "decimal"
     if key not in item and field not in risks.get(role, {}):
         risks.setdefault(role, {})[field] = {**cell_info(item, index, field, value, "格式有歧义"), "option": key}
 
 
-def report_data(book, role, item, risks=None, digest=None, prior=(0, 0)):
+def report_data(book, role, item, risks=None, digest=None, prior=(0, 0), *, raw=None):
     rows, problems = [], []
-    for index, values in layout.mapped_rows(book[item["sheet"]], item, digest, prior):
+    if raw is None:
+        raw = layout.mapped_rows(book[item["sheet"]], item, digest, prior)
+        item = infer_dates(book, item, role, raw, risks, [])
+    for index, values in raw:
         key = values.get(REPORTS[role][0])
         if str(key).strip().casefold() in {"合计", "总计", "小计", "total", "grand total"}:
             continue
         mapped = {}
         for key, value in values.items():
-            if risks is not None and key != "品类":
-                format_risk(risks, role, item, index, key, value, key == "月份")
+            if risks is not None and key not in {"品类", "月份"}:
+                format_risk(risks, role, item, index, key, value)
             if key == "月份":
-                mapped[key] = layout.canonical_date(value, month_only=True, date_order=item.get("date_order"))
+                mapped[key] = layout.canonical_date(value, month_only=True, date_order=item["date_orders"].get(key))
             elif key == "品类":
                 mapped[key] = str(value).strip() if value is not None else None
             else:
@@ -210,6 +257,7 @@ def read_input(paths, mapping, reader):
     row_numbers, observations, units = {}, {}, {}
     formats, currencies, raw_rows, seen = {}, {}, {}, {}
     manifest, warnings = source_manifest.files(paths)
+    date_formats, date_items = [], {}
     overview = profile.Overview(cell_info, KNOWN_STATES)
     with reader(paths) as book:
         sheet_files = dict(getattr(book, "sheet_files", {}))
@@ -231,21 +279,23 @@ def read_input(paths, mapping, reader):
             sheet = book[item["sheet"]]
             read_item = item
             prior = total_rows, total_cells
+            if role in ("03", "04", "05", "06"):
+                optional = list(profile.DIMENSIONS) if role != "06" else []
+                extra = layout.columns_for(headers, [*optional, *(["单价"] if role == "04" else [])])
+                extra = {k: v for k, v in extra.items() if k not in item["fields"] and v not in item["fields"].values()}
+                if role == "03" and "user_id" in item["fields"]:
+                    extra["客户"] = item["fields"]["user_id"]
+                if extra:
+                    read_item = {**item, "fields": {**item["fields"], **extra}}
+                    if annotations := layout.mapped_units(headers, read_item):
+                        units[role] = annotations
+            rows = layout.mapped_rows(sheet, read_item, digest, prior)
+            if first:
+                date_items[role] = infer_dates(book, item, role, rows, formats, date_formats).get("date_orders", {})
+            item = {**item, "date_orders": date_items[role]}
             if role in REPORTS:
-                report = report_data(book, role, item, formats, digest, prior)
+                report = report_data(book, role, item, formats, raw=rows)
                 rows = report["rows"]
-            else:
-                if role in ("03", "04", "05", "06"):
-                    optional = list(profile.DIMENSIONS) if role != "06" else []
-                    extra = layout.columns_for(headers, [*optional, *(["单价"] if role == "04" else [])])
-                    extra = {k: v for k, v in extra.items() if k not in item["fields"] and v not in item["fields"].values()}
-                    if role == "03" and "user_id" in item["fields"]:
-                        extra["客户"] = item["fields"]["user_id"]
-                    if extra:
-                        read_item = {**item, "fields": {**item["fields"], **extra}}
-                        if annotations := layout.mapped_units(headers, read_item):
-                            units[role] = annotations
-                rows = layout.mapped_rows(sheet, read_item, digest, prior)
             path = book.sheet_paths[sheet.title]
             if digest is not None:
                 token = (role, digest.digest())
@@ -290,8 +340,8 @@ def read_input(paths, mapping, reader):
                     for (field, kind), value in zip(columns.items(), parsed):
                         if field not in raw or raw[field] in (None, ""):
                             continue
-                        if field in DATE_FIELDS or kind != "TEXT":
-                            format_risk(formats, role, item, index, field, raw[field], field in DATE_FIELDS)
+                        if kind != "TEXT":
+                            format_risk(formats, role, item, index, field, raw[field])
                         problem = parse_problem(field, value, kind != "TEXT")
                         if problem:
                             issue = cell_info(item, index, field, raw[field], problem)
@@ -347,25 +397,46 @@ def read_input(paths, mapping, reader):
     logging.getLogger(__name__).info("读取与映射共 %.3f 秒", perf_counter() - started)
     report_months = [row.get("月份") for _, row in reports.get("07", {}).get("rows", [])]
     valid_months = {str(month) for month in report_months if valid_month(month)}
-    detail = overview.months
-    period = {"detail": sorted(detail), "report": sorted(valid_months),
-              "detail_only": sorted(detail - valid_months), "report_only": sorted(valid_months - detail),
-              "suggested": sorted(detail | valid_months),
-              "source": "报表与明细并集" if valid_months and detail else "来自报表" if valid_months else "明细推断"}
-    return {
+    workbook = {
         "name": " + ".join(p.name for p in paths), "path": "\n".join(str(p) for p in paths), "sources": sources, "reports": reports,
-        "documents": documents, "sheets": sheets, "months": period["suggested"], "period": period, "units": units,
+        "documents": documents, "sheets": sheets, "period": {"report": sorted(valid_months)}, "units": units,
         "layout": resolved, "catalog": catalog, "sheet_names": sheet_names, "sheet_files": sheet_files,
-        "quality": {**overview.finish(units), "files": list(manifest.values()), "warnings": warnings}, "format_risks": formats, "currencies": currencies,
+        "quality": {**overview.finish(units), "date_formats": date_formats, "files": list(manifest.values()), "warnings": warnings}, "format_risks": formats, "currencies": currencies,
         "currency_set": sorted({u for values in currencies.values() for u in values}),
         "source_hash": fingerprint(sources), "raw_rows": raw_rows, "row_numbers": row_numbers, "observations": observations,
     }
+
+    return suggested_period(workbook, proposals(workbook))
+
+
+def suggested_period(book, rules):
+    quality = book["quality"]
+    dates = quality["dates"]
+    fields = {rule.get("time_field") or ("会话时间" if key == "conversion" else
+              DEFINITIONS.get(key, {}).get("review", {}).get("time"))
+              for key, rule in rules.items() if isinstance(rule, dict)}
+    detail = {m for field in fields for m in dates.get(field, {}).get("values", ())}
+    report = set(book["period"]["report"])
+    suggested = detail | report
+    period = {"detail": sorted(detail), "report": sorted(report),
+              "detail_only": sorted(detail - report), "report_only": sorted(report - detail),
+              "suggested": sorted(suggested), "available": sorted(set(quality["months"]) | report),
+              "source": "报表与归月字段并集" if report and detail else "来自报表" if report else "明细推断"}
+    warnings = [w for w in quality["warnings"] if w != quality.get("auxiliary_warning")]
+    outside = [f"{field}（{'、'.join(extra)}）" for field, data in dates.items()
+               if field not in fields and (extra := sorted(set(data["values"]) - suggested))]
+    warning = ""
+    if outside:
+        warning = "辅助日期超出建议期间，未用于扩展稽核月份。" + "、".join(outside)
+        warnings.append(warning)
+    return {**book, "months": period["suggested"], "period": period,
+            "quality": {**quality, "warnings": warnings, "auxiliary_warning": warning}}
 
 
 def select_period(book, months):
     period = book["period"]
     if (not isinstance(months, list) or not months or not all(isinstance(m, str) for m in months)
-            or len(set(months)) != len(months) or set(months) - set(period["suggested"])):
+            or len(set(months)) != len(months) or set(months) - set(period.get("available", period["suggested"]))):
         raise ValueError("请在已识别的月份中勾选并确认本次稽核期间。")
     selected = sorted(months)
     reports = book["reports"].copy()
@@ -462,8 +533,12 @@ def period_text(run):
 
 def format_labels(run):
     options = {"dot": "点号小数", "comma": "逗号小数", "dmy": "日/月/年", "mdy": "月/日/年"}
+    for record in run.get("quality", {}).get("date_formats", []):
+        yield record["label"]
     for role, setting in run.get("formats", {}).items():
-        yield layout.LABELS[role] + " · " + "、".join(options[value] for value in setting.values())
+        labels = [options[setting[k]] for k in ("decimal", "date_order") if k in setting]
+        if labels:
+            yield layout.LABELS[role] + " · " + "、".join(labels)
 
 
 def valid_month(value):
@@ -570,6 +645,11 @@ def proposals(workbook):
             document = text.get(setting["document"], "")
             matches = [v for v in values if v in document and
                        any(word in v.casefold() for word in setting.get("keywords", [""]))]
+            if key == "states" and document:
+                shared = definition_checks.extract("orders", evidence(workbook, "orders"), setting["document"])["states"]
+                if shared["state"] != "未识别":
+                    defaults[key] = shared["value"]
+                    continue
             choices = matches or [v for v in values if v.casefold() in setting["fallback"]]
             defaults[key] = choices if FIELDS[key]["type"] == "list" else next(iter(choices), None)
         elif key == "category_source":
@@ -647,9 +727,29 @@ def map_statuses(book, mapping):
                               "version": fingerprint(normalized)}}
 
 
+def check_confirmed_states(book, rules, confirmed):
+    if not isinstance(confirmed, dict):
+        raise ValueError("请重新确认明细中不存在的状态。")
+    if not fields_present(book, "03", ["订单状态"]):
+        return
+    counts = book.get("state_mapping", {}).get("after", book["quality"]["statuses"])
+    for metric, rule in rules.items():
+        states = rule.get("states") if isinstance(rule, dict) else None
+        if not isinstance(states, list) or not all(isinstance(s, str) for s in states):
+            continue
+        missing = [s for s in states if s not in counts]
+        if not missing:
+            continue
+        actual = "，".join(f"{s}（{n} 行）" for s, n in counts.items()) or "无记录"
+        warning = f"{METRICS[metric][0]} · 状态 {'、'.join(missing)} 在明细中不存在，明细实际状态为：{actual}。"
+        if confirmed.get(metric) != states:
+            raise ValueError(warning + "请修改状态或勾选「我确认」后继续。")
+        book["quality"]["warnings"].append(warning + "已明确确认继续运行。")
+
+
 def prepare_run(book, payload):
     rules = payload["rules"]
-    book = select_period(book, payload.get("months"))
+    book = select_period(suggested_period(book, rules), payload.get("months"))
     if not isinstance(payload.get("thresholds", {}), dict):
         raise ValueError("容差与重要性阈值格式有误。")
     book["thresholds"] = metric_thresholds(payload.get("thresholds", {}), rules)
@@ -692,11 +792,14 @@ def prepare_run(book, payload):
         checked = confirmations.get(key, {})
         if not strict and (not isinstance(checked, dict) or field not in checked or checked[field] != gap["value"]):
             missing.append(METRICS[key][0] + "的" + gap["label"])
+    excluded = {g["metric"] for g in gaps} if strict else set()
+    check_confirmed_states(book, {k: r for k, r in rules.items() if k not in excluded},
+                           payload.get("confirmed_missing_states", {}))
     if missing:
         raise ValueError("请逐项确认无文档依据的字段，或开启无依据即阻断。" + "、".join(missing))
     book["item_policy"] = item_policy(payload.get("item_policy", {}), rules)
-    book["formats"] = {k: {f: item[f] for f in ("decimal", "date_order") if f in item}
-                       for k, item in book["layout"].items() if "decimal" in item or "date_order" in item}
+    book["formats"] = {k: {f: item[f] for f in ("decimal", "date_order", "date_orders") if f in item}
+                       for k, item in book["layout"].items() if "decimal" in item or "date_order" in item or item.get("date_orders")}
     for key, rule in rules.items():
         if strict and any(g["metric"] == key for g in gaps):
             continue
@@ -707,10 +810,10 @@ def prepare_run(book, payload):
         for role, names in required.items():
             for field, issue in book["format_risks"].get(role, {}).items():
                 if field in names:
-                    raise ValueError(issue_message(issue) + "请在工作表与列映射中指定数字或日期格式并应用。")
+                    raise ValueError(issue_message(issue) + f"影响{METRICS[key][0]}，请在工作表与列映射中指定数字或日期格式并应用。")
     book["gaps"] = gaps
     book["strict_evidence"] = strict
-    book["excluded_metrics"] = {g["metric"] for g in gaps} if strict else set()
+    book["excluded_metrics"] = excluded
     return book
 
 
@@ -780,7 +883,7 @@ def excluded_sql(policy):
             " ELSE CASE " + prefixes + f" ELSE {int('商品' in skipped)} END END END")
 
 
-def compile_query(metric, rule, months, additional_success=(), *, detail=False, policy=None, lineage=False):
+def compile_query(metric, rule, months, additional_success=(), *, detail=False, policy=None, lineage=False, count_items=False):
     validate_rules(metric, rule)
     if metric not in BUILTINS:
         if detail:
@@ -822,6 +925,14 @@ GROUP BY bucket"""
     WHERE 订单状态 IN ({states}) AND substr("{rule['time_field']}", 1, 7) IN ({date_list})
 )"""
     if metric == "orders":
+        if count_items:
+            joined = " FROM eligible o JOIN items i ON i.order_id = o.order_id"
+            if lineage:
+                # Attribute each order's line count to its original order row for contribution exports.
+                return cte + "\nSELECT o.month, o.source_row, NULL, COUNT(*)" + joined + " GROUP BY o.month, o.source_row"
+            columns = ", o.order_id AS entity" if detail else ""
+            group = ", o.order_id" if detail else ""
+            return cte + f"\nSELECT o.month AS bucket{columns}, COUNT(*) AS value{joined} GROUP BY o.month{group}"
         if lineage:
             return cte + "\nSELECT month, source_row, NULL, 1 FROM eligible"
         if detail:
@@ -1480,6 +1591,12 @@ def document_hash(workbook):
 
 
 MAX_TRIALS = 12
+ITEM_COUNT = "按明细行计数"
+
+
+def item_count_evidence(row):
+    return (f"报表可能按明细行数计数，未对订单号去重。"
+            f"同一月份、状态范围内有 {int(row['reported']):,} 行明细、{int(row['expected']):,} 个订单。")
 
 
 def state_candidates(workbook, metric, rule):
@@ -1507,35 +1624,64 @@ def state_candidates(workbook, metric, rule):
     return list(options.values())
 
 
+MULTIPLE_CAUSES = "多个可能原因都能复现，需人工区分"
+
+
+def trial_advice(title, changes):
+    if "states" in changes:
+        return "核对报表订单清单中新增或排除的订单号及其订单状态。"
+    if "time_field" in changes:
+        return "核对下单时间与支付时间跨月的订单号，确认实际归月字段。"
+    if title == ITEM_COUNT:
+        return "逐单核对明细行数，检查统计前是否按订单号去重。"
+    if "deduplicate" in changes:
+        return "核对主表中重复出现的编号及去重方式。"
+    return f"对照「{title}」的试算 SQL 与报表取数条件，核查差异明细。"
+
+
 def possible_causes(db, workbook, metric, rule, months, actual, rows, detail_trials=None, log=None, conflict=None):
     precision = METRICS[metric][4]
     deviations = {r["bucket"]: r for r in rows if r["status"] in {"数值偏差", "重算缺行"}}
     findings = []
+    priorities = {}
+    options = {}
     passed = {r["bucket"] for r in rows if r["status"] == "通过"}
     candidates = DEFINITIONS[metric]["candidates"] + state_candidates(workbook, metric, rule)
+    if (metric == "orders" and rule["deduplicate"] and fields_present(workbook, "04", ["order_id"])
+            and workbook["sources"].get("items")):
+        candidates.insert(len(DEFINITIONS[metric]["candidates"]),
+                          {"title": ITEM_COUNT, "changes": {}, "additional_success": []})
     if metric == "gmv" and workbook["sources"].get("refunds"):
         candidates.append({"title": "退款事件按快照扣除" if rule["refund_cutoff"] != "snapshot" else "不扣退款事件",
                            "changes": {"refund_cutoff": "snapshot" if rule["refund_cutoff"] != "snapshot" else "none"},
                            "additional_success": []})
+    # Within one metric and period, a state-only subset cannot introduce new source rows.
+    # Reuse only successful value checks. Keep all SQL trials and other validations independent.
+    validated_states = []
     for candidate in candidates[:MAX_TRIALS]:
         operations.stage("候选试算 · " + METRICS[metric][0] + " · " + candidate["title"])
         title, changes, extra = candidate["title"], candidate["changes"], candidate["additional_success"]
         alternative = {**rule, **changes}
-        if alternative == rule and not extra:
+        if alternative == rule and not extra and title != ITEM_COUNT:
             continue
         check = {"title": title, "matched": [], "closer": [], "reductions": {}, "state": "排查线索"}
         if log is not None:
             log.append(check)
-        if reason := (source_requirements(workbook, metric, alternative)
+        states = set(changes["states"]) if changes.keys() == {"states"} else None
+        reuse = states is not None and any(states <= prior for prior in validated_states)
+        if reason := (source_requirements(workbook, metric, alternative, check_values=not reuse)
                       or order_conflict_reason(conflict, metric, alternative)
                       or unit_warning(workbook, metric, alternative)):
             check["skipped"] = reason
             continue
+        if states is not None and not reuse:
+            validated_states.append(states)
         try:
             if metric == "gmv" and workbook.get("item_policy", {}).get(metric) and not reconciled_items(db, workbook, alternative):
                 check["skipped"] = "候选范围内订单与明细金额无法核平。"
                 continue
-            sql = compile_query(metric, alternative, months, extra, policy=workbook.get("item_policy", {}).get(metric))
+            sql = compile_query(metric, alternative, months, extra, policy=workbook.get("item_policy", {}).get(metric),
+                                count_items=title == ITEM_COUNT)
             values = query(db, sql)
         except (sqlite3.Error, ValueError):
             check["skipped"] = "未能在只读查询限制内完成试算。"
@@ -1543,6 +1689,10 @@ def possible_causes(db, workbook, metric, rule, months, actual, rows, detail_tri
         tested = 0
         trials = compare(values, actual, precision, **workbook.get("thresholds", {}).get(metric, {}))
         check["regressions"] = sorted(passed - {r["bucket"] for r in trials if r["status"] == "通过"})
+        # For equal residuals, prefer explicit filtering changes over coincidental month shifts.
+        family = 0 if "states" in changes else 2 if "time_field" in changes else 1
+        priorities[title] = (family, len(check["regressions"]))
+        check["advice"] = trial_advice(title, changes)
         check["residuals"] = {r["bucket"]: r["difference"] for r in trials if r["bucket"] in deviations}
         for trial in trials:
             bucket = trial["bucket"]
@@ -1560,13 +1710,21 @@ def possible_causes(db, workbook, metric, rule, months, actual, rows, detail_tri
             if not residual:
                 check["matched"].append(bucket)
             if detail_trials is not None and (previous is None or residual < abs(Decimal(previous))):
-                if bucket not in detail_trials or residual < abs(Decimal(detail_trials[bucket][3])):
-                    detail_trials[bucket] = (title, alternative, extra, trial["difference"])
+                options.setdefault(bucket, []).append((title, alternative, extra, trial["difference"]))
         if check["matched"]:
             check["state"] = "可复现"
             findings.append({"title": title, "matched": check["matched"], "sql": sql})
         if check["closer"]:
             findings.append({"title": title, "closer": check["closer"], "tested": tested, "sql": sql})
+    if log is not None:
+        log.sort(key=lambda t: (not t["matched"], priorities.get(t["title"], (3, 0))))
+    findings.sort(key=lambda f: ("matched" not in f, priorities[f["title"]]))
+    for bucket, trials in options.items():
+        trials.sort(key=lambda t: (abs(Decimal(t[3])), priorities[t[0]]))
+        exact = [t for t in trials if not Decimal(t[3])]
+        detail_trials[bucket] = trials[0]
+        if len(exact) > 1:
+            deviations[bucket]["alternatives"] = [{"trial": t} for t in exact[1:]]
     return findings
 
 
@@ -1621,6 +1779,10 @@ def row_reason(row, result):
             "数值格式错误": "该分组的值不符合指标的数字格式或整数精度。",
         }.get(status, status)
     candidates = [item["title"] for item in result.get("hypotheses", []) if row["bucket"] in item.get("matched", [])]
+    if len(candidates) > 1:
+        return MULTIPLE_CAUSES + "。" + "、".join(candidates) + "。"
+    if candidates == [ITEM_COUNT]:
+        return item_count_evidence(row)
     if candidates:
         return "可能原因：" + "、".join(candidates) + "。复现 SQL 得到了相同的报表值，实际取数逻辑待确认。"
     return "报表值与确认口径重算值有差异。现有证据未复现具体原因，需核对生成报表的 SQL、筛选条件及数据时点。"
@@ -1658,11 +1820,8 @@ def add_drilldowns(db, metric, rule, months, result, trials, top_n, budget, poli
     local = result["sql"] == compile_query(metric, rule, months, policy=policy)
     base = compile_query(metric, rule, months, detail=True, policy=policy)
     cache = {}
-    for row in result["rows"]:
-        if row["status"] not in {"数值偏差", "重算缺行", "报表缺行"}:
-            continue
+    def attach(row, trial, target):
         bucket = row["bucket"]
-        trial = trials.get(bucket)
         items = []
         measure = "重算构成"
         if not local:
@@ -1680,7 +1839,8 @@ def add_drilldowns(db, metric, rule, months, result, trials, top_n, budget, poli
                 note = "仅展示重算构成，缺少可归因的报表明细。"
             if title not in cache:
                 try:
-                    candidate = compile_query(metric, alternative, months, extra, detail=True, policy=policy) if trial else None
+                    candidate = compile_query(metric, alternative, months, extra, detail=True, policy=policy,
+                                              count_items=title == ITEM_COUNT) if trial else None
                     cache[title] = detail_query(db, metric, base, candidate, top_n)
                 except (sqlite3.Error, ValueError):
                     cache[title] = None
@@ -1698,9 +1858,20 @@ def add_drilldowns(db, metric, rule, months, result, trials, top_n, budget, poli
         if size > budget["bytes"]:
             result["drilldown_limited"] = True
             return
-        row["drilldown"] = detail
+        target["drilldown"] = detail
         budget["bytes"] -= size
         budget["rows"] -= len(items)
+
+    for row in result["rows"]:
+        if row["status"] in {"数值偏差", "重算缺行", "报表缺行"}:
+            attach(row, trials.get(row["bucket"]), row)
+            if result.get("drilldown_limited"):
+                return
+    for row in result["rows"]:
+        for option in row.get("alternatives", []):
+            attach(row, option["trial"], option)
+            if result.get("drilldown_limited"):
+                return
 
 
 def check_sql(db, sql, expected, precision, actual=None, duplicates=(), *, months=None):
@@ -1928,6 +2099,10 @@ def run_audit(workbook, rules, mode, sql_generator=None, reference=None, *, top_
                     rows = standards.evaluate(expected, workbook["bounds"][metric], required, precision,
                                               thresholds[metric]["materiality"])
                 else:
+                    # A month selected for another metric does not imply a missing report row.
+                    scope = workbook["period"].get("metrics", {}).get(metric)
+                    if scope:
+                        required = [m for m in required if m in scope["detail"] or m in scope["report"]]
                     rows = compare(expected, actual, precision, duplicates, required, **thresholds[metric])
                 for row in rows:
                     row["cells"] = [] if standard else cells.get(row["bucket"], [])

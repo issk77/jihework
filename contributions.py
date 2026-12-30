@@ -50,11 +50,11 @@ def custom_query(metric, *, membership=False):
     return role, spec["review"]["time"], f"SELECT {bucket}, {alias}.rowid, {parent}, {expr} FROM {source}"
 
 
-def projection(book, metric, rule, extra=()):
+def projection(book, metric, rule, extra=(), *, count_items=False):
     if metric not in audit.BUILTINS:
         return custom_query(metric)
     role = {"conversion": "06", "units": "04"}.get(metric, "03")
-    sql = audit.compile_query(metric, rule, book["months"], extra, lineage=True,
+    sql = audit.compile_query(metric, rule, book["months"], extra, lineage=True, count_items=count_items,
                               policy=book.get("item_policy", {}).get(metric))
     return role, rule.get("time_field", "会话时间"), sql
 
@@ -143,7 +143,7 @@ def attach(db, book, metric, rule, result):
         _, alternative, extra, _ = trials[next(iter(keys))] if title else (None, rule, (), None)
         idx = 2 if title else 0
         try:
-            role, time, sql = projection(book, metric, alternative, extra)
+            role, time, sql = projection(book, metric, alternative, extra, count_items=title == audit.ITEM_COUNT)
             with audit.guarded_cursor(db, sql) as cursor:
                 for bucket, pos, parent, value in cursor:
                     key = str(bucket)
@@ -167,8 +167,8 @@ def attach(db, book, metric, rule, result):
 
 
 
-def collect(db, book, metric, rule, bucket, expected, extra=()):
-    role, time, sql = projection(book, metric, rule, extra)
+def collect(db, book, metric, rule, bucket, expected, extra=(), *, count_items=False):
+    role, time, sql = projection(book, metric, rule, extra, count_items=count_items)
     amounts = defaultdict(Decimal)
     with audit.guarded_cursor(db, sql) as cursor:
         for key, pos, _, amount in cursor:
@@ -246,7 +246,7 @@ def safe_cell(sheet, value):
     return value
 
 
-def export(directory, base, run, metric, bucket):
+def export(directory, base, run, metric, bucket, candidate_index=0):
     result = run["metrics"].get(metric, {})
     row = next((r for r in result.get("rows", []) if r["bucket"] == bucket), None)
     if not row or metric not in audit.METRICS:
@@ -258,7 +258,11 @@ def export(directory, base, run, metric, bucket):
     if (base["source_hash"] != run["source_hash"] or
             (metric not in audit.BUILTINS and result["sql"] != audit.DEFINITIONS[metric]["sql"])):
         raise ValueError("源数据已变化，请重新运行。")
-    trial = result.get("group_trials", {}).get(bucket)
+    alternatives = row.get("alternatives", [])
+    if type(candidate_index) is not int or not 0 <= candidate_index <= len(alternatives):
+        raise ValueError("请选择本组已复现的候选。")
+    trial = (alternatives[candidate_index - 1]["trial"] if candidate_index
+             else result.get("group_trials", {}).get(bucket))
     operations.stage("核对分组与候选贡献")
     note = ""
     with closing(audit.make_db(book)) as db:
@@ -272,7 +276,8 @@ def export(directory, base, run, metric, bucket):
             with audit.guarded_cursor(db, sql) as cursor:
                 included = {book["row_numbers"][role][pos-1]: None for key, pos, _, _ in cursor if str(key) == bucket}
             note = "此自定义公式无法逐行分摊。纳入行按原 SQL 筛选，贡献列留空，请核对组重算值。"
-        candidate = collect(db, book, metric, trial[1], bucket, row["reported"], trial[2])[2] if trial else {}
+        candidate = collect(db, book, metric, trial[1], bucket, row["reported"], trial[2],
+                            count_items=trial[0] == audit.ITEM_COUNT)[2] if trial else {}
     mapping = base["layout"][role]["fields"]
     fields = sorted(mapping, key=mapping.get)
     if role == "04" and "单价" in next(iter(base["raw_rows"][role].values()), {}):

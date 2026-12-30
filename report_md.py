@@ -193,14 +193,19 @@ def render(run, review=None, base_url=""):
                 measure(d["metric"], definitions[d["metric"]], d.get("after_expected")), measure(d["metric"], definitions[d["metric"]], d["before_delta"], True), measure(d["metric"], definitions[d["metric"]], d["after_delta"], True), plain(d["before"] + " → " + d["after"]))
                for d in run["drift"]])
     if issues := run.get("issues"):
-        lines.extend([f"### 行级问题 · 共 {len(issues)} 项", "", "按类型汇总，完整记录见筛查 Excel。", ""])
-        counts = Counter((i["severity"], i["problem"]) for i in issues)
+        total = run.get("issues_total", len(issues))
+        counts = Counter()
         samples = {}
         for issue in issues:
             group = (issue["severity"], issue["problem"])
-            samples.setdefault(group, [])
-            if len(samples[group]) < 3:
-                samples[group].append(f'{issue["sheet"]}!{issue["cell"]}')
+            counts[group] += issue.get("count", 1)
+            locations = samples.setdefault(group, [])
+            for point in issue.get("examples", [issue]):
+                if len(locations) == 3:
+                    break
+                locations.append(f'{point["sheet"]}!{point["cell"]}')
+        note = "按类型汇总" if sum(counts.values()) == total else "仅汇总预览中可见的问题"
+        lines.extend([f"### 行级问题 · 共 {total} 项", "", note + "，完整记录见筛查 Excel。", ""])
         table(["级别", "问题", "数量", "位置样例"],
               [(plain(level), plain(title), count, "、".join(samples[level, title])) for (level, title), count in counts.items()])
     lines.extend(["### 风险清单", ""])

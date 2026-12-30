@@ -289,6 +289,47 @@ def save_run(path, result, custom=None, *, report_sql=None, choice=None):
     return result
 
 
+def issue_preview(issues, row_ids=None):
+    """Group status warnings before applying the display limit. Keep source issues untouched."""
+    visible, states = [], {}
+    total = displayed = 0
+
+    def example(issue):
+        point = {k: issue[k] for k in ("sheet", "row", "cell", "condition")}
+        if row_ids is not None:
+            point["row_id"] = row_ids[issue["sheet"], issue["row"]]
+        return point
+
+    for issue in issues:
+        total += 1
+        status = issue.get("severity") == "警告" and issue.get("field") == "订单状态"
+        if status:
+            key = issue["problem"], issue["raw"]
+            if key in states:
+                group = states[key]
+                if group is not None:
+                    if "examples" not in group:
+                        group.update(count=1, examples=[example(group)], isolated_count=int(group.get("isolated", False)))
+                    group["count"] += 1
+                    group["isolated_count"] += int(issue.get("isolated", False))
+                    if len(group["examples"]) < 3:
+                        group["examples"].append(example(issue))
+                continue
+        displayed += 1
+        item = None
+        if len(visible) < ISSUE_PREVIEW_LIMIT:
+            item = dict(issue)
+            if row_ids is not None:
+                item["row_id"] = row_ids[issue["sheet"], issue["row"]]
+            visible.append(item)
+        if status:
+            states[key] = item
+    preview = {"issues": visible}
+    if displayed != total:
+        preview["issues_display_total"] = displayed
+    return preview
+
+
 def get_history(path, run_id=None, *, preview=False, with_source=False):
     with closing(get_db(path)) as db:
         if run_id is None:
@@ -309,8 +350,8 @@ def get_history(path, run_id=None, *, preview=False, with_source=False):
         if preview:
             result["issues_total"] = row["total"] or 0
             items = db.execute("""SELECT item.value FROM runs r, json_each(r.result, '$.issues') item
-                                   WHERE r.id = ? LIMIT ?""", (run_id, ISSUE_PREVIEW_LIMIT))
-            result["issues"] = [json.loads(item[0]) for item in items]
+                                   WHERE r.id = ?""", (run_id,))
+            result.update(issue_preview(json.loads(item[0]) for item in items))
         if "monthly" not in result:
             result["monthly"] = monthly_comparison(db, result)
         attach_verdicts(db, result)
@@ -423,7 +464,7 @@ def export_manifest(run, kind, selection=None):
     issues = run.get("issues", [])
     samples = []
     if kind == "html":
-        issues = issues[:200]
+        issues = issue_preview(issues)["issues"]
         quality = run.get("quality", {})
         samples = [s for check in quality.get("checks", {}).values() for s in check.get("samples", [])]
         samples.extend(quality.get("examples", {}).values())
@@ -602,7 +643,7 @@ class Dashboard(BaseHTTPRequestHandler):
                 ref = run.get("input_ref")
                 if run.get("demo"):
                     self.send_json(contributions.export(getattr(self.server, "reports_dir", ROOT / "reports"),
-                                                         demo_book(history), run, payload["metric"], payload["bucket"]))
+                                                         demo_book(history), run, payload["metric"], payload["bucket"], payload.get("candidate", 0)))
                     return
                 if not ref:
                     raise ValueError("旧记录未保存来源信息，请重新导入并运行。")
@@ -612,7 +653,7 @@ class Dashboard(BaseHTTPRequestHandler):
                     raise ValueError("源文件或映射已变化，请重新导入并运行。")
                 try:
                     exported = contributions.export(getattr(self.server, "reports_dir", ROOT / "reports"),
-                                                    book, run, payload["metric"], payload["bucket"])
+                                                    book, run, payload["metric"], payload["bucket"], payload.get("candidate", 0))
                 except (sqlite3.Error, ArithmeticError) as error:
                     raise ValueError("无法在只读限制内核对本组逐行贡献，未生成文件。") from error
                 self.send_json(exported)
@@ -759,7 +800,20 @@ class Dashboard(BaseHTTPRequestHandler):
                 if payload.get("save_mapping") is True and isinstance(payload.get("mapping"), dict):
                     datasets.save_plan(history, workbook)
                     plan_status = "已保存映射。换月后会核对文件名和表头。"
-                quality = import_quality(history, workbook, True)
+                confirmed = {**rules, **saved}
+                suggested = audit.suggested_period(workbook, confirmed)
+                quality = import_quality(history, suggested, True)
+                quality["date_formats"] = [dict(record) for record in quality["date_formats"]]
+                for record in quality.get("date_formats", []):
+                    if not record["order"]:
+                        affected = []
+                        for key, rule in confirmed.items():
+                            required = audit.required_fields(workbook, key, rule)
+                            spec = audit.DEFINITIONS[key]
+                            required[spec["report"]] = [spec["grain"]]
+                            if record["field"] in required.get(record["role"], []):
+                                affected.append(spec["label"])
+                        record["affected"] = affected
                 self.send_json({
                     "plan_status": plan_status, "mapping_changed": changed,
                     "preview_digest": payload.get("preview_digest"), "uploaded": workbook["uploaded"],
@@ -773,17 +827,17 @@ class Dashboard(BaseHTTPRequestHandler):
                     "schema": model.schema(),
                     "extracted": {key: definition_checks.extract(key, audit.evidence(workbook, key), spec["document"])
                                   for key, spec in audit.DEFINITIONS.items()},
-                    **{key: workbook[key] for key in ("path", "name", "sheets", "months", "catalog", "layout", "sheet_names")},
-                    "version": None if changed else input_version(workbook), "rules": {**rules, **saved}, "saved": list(saved),
+                    **{key: suggested[key] for key in ("path", "name", "sheets", "months", "catalog", "layout", "sheet_names")},
+                    "version": None if changed else input_version(workbook), "rules": confirmed, "saved": list(saved),
                     "readiness": audit.workbook_readiness(workbook),
-                    "period": workbook["period"], "units": workbook["units"], "format_risks": workbook["format_risks"],
+                    "period": suggested["period"], "units": workbook["units"], "format_risks": workbook["format_risks"],
                     "metric_units": {k: audit.unit_info(workbook, k) for k in audit.METRICS},
                     "recognition": layout.describe(workbook["catalog"], audit.ROLE_FIELDS, workbook["layout"]),
                     "key_fields": sorted(audit.KEY_FIELDS),
                     "roles": [{"id": role, "label": layout.LABELS[role],
                                "fields": {field: layout.ALIASES.get(field, ()) for field in fields}}
                               for role, fields in audit.MAPPING_FIELDS.items()],
-                    "prompt": audit.codex_prompt(workbook["months"]),
+                    "prompt": audit.codex_prompt(suggested["months"]),
                     "evidence": {metric: audit.evidence(workbook, metric) for metric in LABELS},
                 })
                 return
@@ -814,13 +868,13 @@ class Dashboard(BaseHTTPRequestHandler):
                     # A row can match multiple conditions. IDs are local to this preview.
                     row_id = row_ids.setdefault((issue["sheet"], issue["row"]), len(row_ids))
                     group_rows.setdefault(name, set()).add(row_id)
-                visible = [{**i, "row_id": row_ids[i["sheet"], i["row"]]} for i in issues[:ISSUE_PREVIEW_LIMIT]]
+                visible = issue_preview(issues, row_ids)
                 cached = False
                 if payload.get("baseline_profile_id"):
                     keys = session.keys(workbook, payload["version"], payload["baseline_profile_id"], active)
                     cached = session.covers(history, keys)
                 operations.stage("完成行级检查", seal=True)
-                self.send_json({"issues": visible, "total": len(issues), "groups": groups,
+                self.send_json({**visible, "total": len(issues), "groups": groups,
                                 "group_rows": {k: len(rows) for k, rows in group_rows.items()},
                                 "group_row_ids": {k: sorted(rows) for k, rows in group_rows.items()},
                                 "baseline_cached": cached})
@@ -938,7 +992,7 @@ class Dashboard(BaseHTTPRequestHandler):
             saved = save_run(history, result, custom=custom, report_sql=payload.get("report_sql"),
                              choice=(kind, reference) if reference else None)
             # History and exports need every issue. Limit only the HTTP response.
-            self.send_json({**saved, "issues": saved["issues"][:ISSUE_PREVIEW_LIMIT]})
+            self.send_json({**saved, **issue_preview(saved["issues"])})
         except MemoryError:
             self.send_json({"error": "本机可用内存不足，操作已停止。请关闭其他大型程序，按月份拆分明细和对应报表后重试。"}, 503)
         except (ValueError, TypeError, OSError, BadZipFile, InvalidFileException) as error:
@@ -969,7 +1023,7 @@ class Dashboard(BaseHTTPRequestHandler):
             review = run.pop("accepted_review")
             if kind == "html":
                 run["issues_total"] = len(run.get("issues", []))
-                run["issues"] = run.get("issues", [])[:ISSUE_PREVIEW_LIMIT]
+                run.update(issue_preview(run.get("issues", [])))
                 self.send_json({"report": run, "review": review})
                 return
             content = excel_export.build_export(run, payload.get("selection"), review)
