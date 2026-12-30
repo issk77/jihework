@@ -217,15 +217,16 @@ def build_export(run, selection, review=None):
                         ("指标", "分组", "明细类型", "明细 ID", "数值含义", "数值", "说明"), detail_widths)
             index = 8
             for metric, row in rows:
-                detail = row.get("drilldown")
-                if not detail:
-                    continue
-                for item in detail["items"] or [{}]:
-                    add_row(details, index, (
-                        definitions[metric]["label"], row["bucket"], "会话" if metric == "conversion" else "订单",
-                        item.get("id"), detail["measure"], item.get("value"), detail["note"],
-                    ), detail_widths)
-                    index += 1
+                for source in [row, *row.get("alternatives", [])]:
+                    detail = source.get("drilldown")
+                    if not detail:
+                        continue
+                    for item in detail["items"] or [{}]:
+                        add_row(details, index, (
+                            definitions[metric]["label"], row["bucket"], "会话" if metric == "conversion" else "订单",
+                            item.get("id"), detail["measure"], item.get("value"), detail["note"],
+                        ), detail_widths)
+                        index += 1
             details.auto_filter.ref = f"B7:H{index - 1}"
         if evidence_ids:
             refs = book.create_sheet("原因与证据")
