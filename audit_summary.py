@@ -225,6 +225,8 @@ def group_analysis(key, spec, row, orders):
 
 def trial_cause(key, spec, row, title, analysis):
     """仅在单一状态的纳入或排除能核回整组差额时，说明该状态的影响。"""
+    if title == audit.ITEM_COUNT:
+        return audit.item_count_evidence(row)
     reported = measure(key, spec, row["reported"])
     fallback = f"采用「{title}」时，{spec['label']}的试算结果为 {reported}，与报表一致。"
     data = row.get("distribution") or {}
@@ -314,11 +316,21 @@ def conclusion(run, proofs=None):
         # 人工标注只影响待办，不改变摘要覆盖的偏差组。
         for row in sorted(wrong, key=row_priority)[:3]:
             bucket = row["bucket"]
+            exact = [p["title"] for p in by_group[key, bucket] if p["state"] == "可复现"]
             proof = next(iter(by_group[key, bucket]), {})
             state = proof.get("state", "待定位")
             title = proof.get("title", spec["evidence_hint"])
             cause = "证据不足，原因待核实"
-            if state == "可复现":
+            if len(exact) > 1:
+                title = "、".join(exact)
+                cause = audit.MULTIPLE_CAUSES + "。" + title + "。"
+                if audit.ITEM_COUNT in exact:
+                    cause += audit.item_count_evidence(row)
+                checks = {t["title"]: t for t in result.get("trials", [])}
+                analysis[key][bucket]["advice"] = " ".join(
+                    f"「{name}」使原通过的 {len(checks[name]['regressions'])} 组转差。{checks[name]['advice']}"
+                    for name in exact if checks.get(name, {}).get("advice"))
+            elif state == "可复现":
                 cause = trial_cause(key, spec, row, title, analysis[key][bucket])
             elif state != "待定位":
                 cause = f"{state} · {title}，原因待核实"
@@ -330,29 +342,37 @@ def conclusion(run, proofs=None):
                 "verdict": row.get("judgment", {}).get("verdict", "")}))
         pending = [r for r in investigate if r["status"] == "数值偏差" and r.get("difference") is not None]
         matched = Counter()
+        ambiguous = []
         for row in sorted(pending, key=row_priority):
             bucket = row["bucket"]
+            exact = [p["title"] for p in by_group[key, bucket] if p["state"] == "可复现"]
+            if len(exact) > 1:
+                ambiguous.append(f"{label} · {bucket}，{audit.MULTIPLE_CAUSES}。{'、'.join(exact)}。")
+                continue
             proof = next(iter(by_group[key, bucket]), None)
             state, title = (proof["state"], proof["title"]) if proof else ("待定位", spec["evidence_hint"])
             if state == "可复现":
                 matched[title] += 1
+        if ambiguous:
+            problems.append((min(row_priority(r)[0] for r in pending), ambiguous[0]))
         if matched:
             title, n = matched.most_common(1)[0]
             trial = next((t for t in result.get("trials", []) if t["title"] == title), {})
             candidates[title].append((label, n, trial.get("regressions")))
-        elif pending:
+        elif pending and not ambiguous:
             problems.append((min(row_priority(r)[0] for r in pending), f"{label} · {spec['next_check']}"))
     groups = sum(totals.values())
     passed, stopped = totals["正常"], totals["阻断"]
     deviations = totals["重要"] + totals["提示"]
     status = ("无法完成" if not groups or stopped == groups else "存在阻断" if blocked or stopped
               else "存在偏差" if deviations else "数值通过")
-    actions = list(unfinished)
+    coverage = list(unfinished)
     for kind, items in gaps.items():
         if kind.endswith(" 报表缺行"):
-            actions.append(f"核对 {kind.removesuffix(' 报表缺行')} 的报表是否缺少{examples(items)}。")
+            coverage.append(f"核对 {kind.removesuffix(' 报表缺行')} 的报表是否缺少{examples(items)}。")
         else:
-            actions.append(f"核对{kind}，{examples(items)}。")
+            coverage.append(f"核对{kind}，{examples(items)}。")
+    actions = []
     if run.get("unverifiable"):
         actions.append("核对无法复验的原报告、分组和口径。")
     if awaiting:
@@ -365,7 +385,13 @@ def conclusion(run, proofs=None):
             warning += "。历史记录缺少完整的转差统计"
         names = examples(label for label, _, _ in entries)
         actions.append(f"核对{names}的取数逻辑。「{title}」可复现 {count} 组差额，原因待核实{warning}。")
-    actions.extend(text for _, text in sorted(problems, key=lambda pair: pair[0]))
+    for _, text in sorted(problems, key=lambda pair: pair[0]):
+        # Keep missing months next to the numeric checks for the same metric.
+        label = text.split(" · ", 1)[0]
+        related = [note for note in coverage if label in note]
+        actions.append(text + "".join(related))
+        coverage = [note for note in coverage if note not in related]
+    actions.extend(coverage)
     if not actions and (deviations or stopped):
         actions.append("核对人工判定与复验记录。")
     if not actions:
