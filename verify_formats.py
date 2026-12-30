@@ -82,6 +82,12 @@ def matrix(folder, full=False):
         ]
     for options, error in cases:
         book = make_case(path, **options)
+        if options.get("day") == "12/01/2026":
+            assert book["format_risks"]["03"]["下单时间"]["option"] == "date_order"
+            assert not book["period"]["detail"]
+            assert audit.run_audit(book, {"gmv": RULE}, "excel")["metrics"]["gmv"]["blocked"]
+            book["layout"]["03"]["date_orders"] = {"下单时间": "dmy"}
+            book = audit.load_input(str(path), book["layout"])
         rule = {**RULE, "states": ["1"]} if error == "状态码" else RULE
         run = audit.run_audit(book, {"gmv": rule}, "excel")
         result = run["metrics"]["gmv"]
@@ -115,6 +121,20 @@ def matrix(folder, full=False):
         assert audit.numeric("1.234,56") == "1.234,56"
     with patch.dict(audit.PARSING, date_formats=["%d/%m/%Y", "%m/%d/%Y"]):
         assert audit.layout.canonical_date("03/04/2026") == "03/04/2026"
+    with closing(Workbook()) as wb:
+        sheet = wb.active
+        sheet.append(["订单号", "订单状态", "下单时间", "支付时间"])
+        sheet.append(["A", "已支付", "1/5/2026 2:04", "1/5/2026"])
+        sheet.append(["B", "已支付", "1/31/2026 22:56", "31/1/2026"])
+        wb.save(path)
+        inferred = audit.load_input(str(path))
+        assert inferred["sources"]["orders"][0][1:3] == ["2026-01-05 02:04:00", "2026-05-01"]
+        assert not inferred["format_risks"]
+        sheet.append(["C", "已支付", "31/1/2026", "2026-01-01"])
+        wb.save(path)
+        conflict = audit.load_input(str(path))
+        assert set(conflict["format_risks"]["03"]) == {"下单时间"}
+        assert "下单时间" not in conflict["quality"]["dates"]
     mixed_readers(folder)
     if full:
         large_case(folder)
