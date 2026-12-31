@@ -57,6 +57,34 @@
     <dialog id="metric-dialog" aria-labelledby="metric-title">
       <div class="section-title"><h2 id="metric-title">新增指标</h2><button type="button" id="metric-close">关闭</button></div>
       <form id="metric-draft">
+        <label>指标定义<select id="cfg-example">
+          <option value="">配置指标 · 自定义</option>
+          <option value="aov">配置指标 · 客单价</option>
+          <option value="refund_rate">配置指标 · 退款率</option>
+          <option value="repurchase_rate">复购率 · 特殊指标（SQL 定义）</option>
+          <option value="sql">其他特殊指标（SQL 定义）</option>
+        </select></label>
+        <fieldset id="metric-config" hidden disabled>
+          <p class="mapping-note" id="cfg-tip"></p>
+          <div class="rule-fields">
+            <label>指标名<input id="cfg-label" required maxlength="60" placeholder="下单用户数"></label>
+            <label>报表列名<input id="cfg-column" required maxlength="80" placeholder="对应报表表头"></label>
+            <label>来源<select id="cfg-source"><option value="orders">订单主表</option><option value="items">订单明细</option><option value="sessions">会话</option></select></label>
+            <label>分组维度<select id="cfg-grain"><option>月份</option><option>品类</option></select></label>
+            <label>指标类型<select id="cfg-type"><option value="sum">求和</option><option value="distinct">去重计数</option><option value="ratio">比率</option></select></label>
+            <label>状态过滤<select id="cfg-filter"></select></label>
+          </div>
+          <div id="cfg-parts"></div>
+          <div id="cfg-rules" class="rule-fields"></div>
+          <div class="rule-fields">
+            <label>单位<input id="cfg-unit" required maxlength="16" placeholder="人、件、元或 %"></label>
+            <label>原值小数位<input id="cfg-precision" type="number" required min="0" max="8" value="2"></label>
+            <label>绝对容差<input id="cfg-absolute" type="number" min="0" step="any" required value="0"></label>
+            <label>相对容差（0.01 为 1%）<input id="cfg-relative" type="number" min="0" step="any" required value="0"></label>
+            <label>重要性阈值<input id="cfg-materiality" type="number" min="0" step="any" required value="0"></label>
+          </div>
+          <p class="check-list" id="cfg-summary" aria-live="polite"></p>
+        </fieldset>
         <div id="metric-model-fields">
         <label>指标名<input name="label" required maxlength="60" placeholder="每月客单价"></label>
         <label>计算规则描述<textarea name="description" required maxlength="3000" rows="4" placeholder="按下单时间归月，已支付订单商品金额之和除以去重订单数，不扣优惠、退款，不含运费。"></textarea></label>
@@ -64,7 +92,12 @@
         <label>报表列名<input name="column" required maxlength="80" placeholder="客单价(元)"></label>
         <p class="mapping-note">将上述内容和表结构发送给已配置的模型，不发送工作簿数据。仅支持按月或品类的单层汇总。</p>
         </div>
-        <div id="metric-template" hidden></div>
+        <section id="metric-special" hidden>
+          <h3>复购率 · 特殊指标（SQL 定义）</h3>
+          <p>当月有至少两笔不同有效订单的用户数 ÷ 当月购买用户数。先按月份、订单号和用户 ID 去重，再按月和用户统计订单数。需映射 user_id。</p>
+          <p>在本机生成只读 SQL，审核后按确认的归月和状态计算。</p>
+          <div class="rule-fields" id="repurchase-rules"></div>
+        </section>
         <div class="rule-fields">
           <label>负责人<input name="owner" maxlength="60" placeholder="未指定"></label>
           <label>更新频率<input name="frequency" maxlength="60" placeholder="随导入重算"></label>
@@ -72,9 +105,9 @@
         <button class="primary" id="metric-generate">发送并起草 SQL</button>
       </form>
       <section id="metric-review" hidden>
-        <h3>审核 SQL 全文</h3>
+        <h3 id="metric-review-title">审核 SQL 全文</h3>
         <pre id="metric-sql"></pre>
-        <p class="check-list">批准后，这条 SQL 将成为本地重算基准。工作台只检查查询结构和读取权限，业务计算规则是否正确取决于你的人工审核。发现问题请修改描述并重新起草。</p>
+        <p id="metric-sql-note" class="check-list">批准后，这条 SQL 将成为本地重算基准。工作台只检查查询结构和读取权限，业务计算规则是否正确取决于你的人工审核。发现问题请修改描述并重新起草。</p>
         <button type="button" id="metric-preview">在当前工作簿试算</button>
         <div id="metric-sample" role="status"></div>
         <div id="metric-confirmations"></div>
