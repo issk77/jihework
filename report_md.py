@@ -235,6 +235,8 @@ def render(run, review=None, base_url=""):
         if spec.get("legacy"):
             lines.extend(["旧版记录未保存完整指标配置，名称和格式按可用信息还原。", ""])
         else:
+            if spec.get("revision"):
+                lines.extend([f'定义 v{spec["revision"]}', ""])
             tolerance = spec["tolerance"]
             original = f"（相对容差 {tolerance['relative']}）" if first_tolerance else ""
             first_tolerance = False
