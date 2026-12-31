@@ -45,9 +45,10 @@ function dimensionLabel(metric, name) {
   const rule = report.rules[metric];
   const field = name === "日期" ? rule.time_field || "会话时间" : name;
   const data = matchesReport(imported, report) ? imported : null;
+  const source = definitions[metric]?.calculation?.source;
   const roles = name === "品类" ? (rule.category_source === "products" ? ["02"] :
     rule.category_source === "items" ? ["04"] : ["03","04","02"]) :
-    metric === "conversion" ? ["06"] : metric === "units" ? ["04","03"] : ["03"];
+    source === "sessions" || metric === "conversion" ? ["06"] : source === "items" || metric === "units" ? ["04","03"] : ["03"];
   let column = field;
   for (const role of roles) {
     const mapping = data?.layout[role];
@@ -147,9 +148,10 @@ function groupProof(row) {
 function drilldownContents(row) {
   const detail = row.drilldown;
   if (!detail) return "";
-  const label = row.metric === "conversion" ? "会话 ID" : "订单 ID";
+  const session = definitions[row.metric]?.calculation?.source === "sessions" || row.metric === "conversion";
+  const label = session ? "会话 ID" : "订单 ID";
   const entries = detail.items.map((item) => cells([item.id,
-    item.value.toLocaleString("zh-CN", {maximumFractionDigits: row.metric === "conversion" ? 10 : 6})]));
+    item.value.toLocaleString("zh-CN", {maximumFractionDigits: session ? 10 : 6})]));
   return "<p>" + esc(detail.note) + "</p>" +
     (entries.length ? table([label, detail.measure + "（按绝对值降序）"], entries) : "");
 }
@@ -189,7 +191,7 @@ function detailTable(rows, interactive = true, offset = 0) {
 function renderMetricEvidence(metric, result) {
   const spec = definitions[metric];
   const version = spec.legacy ? "旧版记录未保存完整指标配置，名称和格式按可用信息还原。" :
-    spec.version ? "计算规则版本 " + spec.version.slice(0,12) + " · 绝对允许误差 " + spec.tolerance.absolute +
+    spec.version ? (spec.revision ? "定义 v" + spec.revision + " · " : "") + "计算规则版本 " + spec.version.slice(0,12) + " · 绝对允许误差 " + spec.tolerance.absolute +
       " · 相对允许误差 " + spec.tolerance.relative + " · 多大差额算重要 " + spec.materiality : "";
   const business = result.sql_checks?.business;
   const check = result.cloud_baseline;
