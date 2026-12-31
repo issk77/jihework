@@ -141,8 +141,8 @@ def validate_review(metric, info, refs, texts, identifiers):
             if raw is None or not NUMBER.fullmatch(str(raw)):
                 continue
             value = Decimal(str(raw).translate(NORMALIZE))
-            facts.append((row["bucket"], field, value, "" if metric == "conversion" else unit))
-            if metric == "conversion":
+            facts.append((row["bucket"], field, value, "" if unit == "%" else unit))
+            if unit == "%":
                 facts.append((row["bucket"], field, value * 100, "个百分点" if field == "difference" else "%"))
     if missing and complete:
         facts.append((None, "missing", Decimal(missing), "行"))
