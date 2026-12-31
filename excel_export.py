@@ -217,13 +217,14 @@ def build_export(run, selection, review=None):
                         ("指标", "分组", "明细类型", "明细 ID", "数值含义", "数值", "说明"), detail_widths)
             index = 8
             for metric, row in rows:
+                session = definitions[metric].get("calculation", {}).get("source") == "sessions" or metric == "conversion"
                 for source in [row, *row.get("alternatives", [])]:
                     detail = source.get("drilldown")
                     if not detail:
                         continue
                     for item in detail["items"] or [{}]:
                         add_row(details, index, (
-                            definitions[metric]["label"], row["bucket"], "会话" if metric == "conversion" else "订单",
+                            definitions[metric]["label"], row["bucket"], "会话" if session else "订单",
                             item.get("id"), detail["measure"], item.get("value"), detail["note"],
                         ), detail_widths)
                         index += 1
@@ -380,6 +381,8 @@ def add_context(sheet, run):
     for spec in definitions.values():
         if limit := spec.get("tolerance"):
             append(spec["label"] + " · 判定", f'绝对容差 {limit["absolute"]} · 相对容差 {limit["relative"]} · 重要性阈值 {spec["materiality"]}')
+        if spec.get("revision"):
+            append(spec["label"] + " · 定义版本", f"v{spec['revision']}")
         append(spec["label"], f"单位 {spec.get('unit') or '未注明'} · 口径版本 {spec.get('version', '不可验证')}")
     if gaps := run.get("gaps"):
         append("缺少文档依据", f"{len(gaps)} 项 · " + ("已阻断相关指标" if run["strict_evidence"] else "已逐项确认"))
