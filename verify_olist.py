@@ -90,15 +90,16 @@ def prepare(files, folder):
 
 
 @contextmanager
-def local_templates(folder):
-    """仅在验证进程使用现有本地模板，不持久化审批或修改用户的 metrics.json。"""
+def local_definitions(folder):
+    """仅在验证进程使用配置与特殊指标草稿，不持久化审批或修改用户的 metrics.json。"""
     original = audit.REGISTRY.copy()
     metrics = {k: v for k, v in original["metrics"].items() if k in audit.BUILTINS}
     try:
         server.publish_metric({"metrics": metrics})
-        for key, parent in (("aov", "gmv"), ("repurchase_rate", "orders")):
-            draft = metric_drafts.template_draft({"template": key, "source_rule": RULES[parent]})
-            metrics[key] = metric_drafts.approved(metric_drafts.draft_fields(draft))
+        aov = metric_drafts.configured_spec({**original["examples"]["aov"], "defaults": RULES["gmv"]})
+        repeat = metric_drafts.draft({"special": "repurchase_rate", "source_rule": RULES["orders"]})
+        for key, spec in (("aov", aov), ("repurchase_rate", metric_drafts.draft_fields(repeat))):
+            metrics[key] = dict(metric_drafts.approved(spec), revision=1, updated="本地测试")
         server.publish_metric({"metrics": metrics})
         config = folder / "metrics.json"
         config.write_text(audit.encode({"metrics": metrics}), encoding="utf-8")
@@ -109,7 +110,7 @@ def local_templates(folder):
 
 
 def check(book, expected, errors):
-    run = audit.run_audit(book, RULES, "excel")
+    run = audit.run_audit(book, {**RULES, "aov": RULES["gmv"]}, "excel")
     detected = {}
     for key, groups in expected.items():
         result = run["metrics"][key]
@@ -144,7 +145,7 @@ def verify(directory):
         return
     scratch = ROOT / ".tmp"
     scratch.mkdir(exist_ok=True)
-    with TemporaryDirectory(dir=scratch) as tmp, local_templates(Path(tmp)):
+    with TemporaryDirectory(dir=scratch) as tmp, local_definitions(Path(tmp)):
         folder = Path(tmp)
         expected, errors = prepare(files, folder)
         book = audit.load_input("\n".join(str(p) for p in sorted(folder.glob("*.csv"))))
