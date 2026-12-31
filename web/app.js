@@ -2,6 +2,7 @@
 "use strict";
 
 const $ = (selector) => document.querySelector(selector);
+let metricExamples, metricFields;
 let labels, fields, definitions, activeLabels, activeDefinitions;
 const modes = {
   excel: "Excel 业务方报表", custom_base: "自选 Excel 标准值",
@@ -708,7 +709,7 @@ function showInput(data, useModel, dates) {
   $("#rule-list").innerHTML = Object.entries(activeLabels).map(([metric, label]) =>
     '<article class="rule" data-metric="' + metric + '"><div class="rule-head"><label class="check"><input type="checkbox" class="approved"' +
     (readiness[metric]?.source ? " disabled" : data.saved?.includes(metric) || dates[metric] ? " checked" : "") +
-    ">确认 " + esc(label) + (data.metric_units[metric].unit ? "（" + esc(data.metric_units[metric].unit) + "）" : "") + "</label></div>" +
+    ">确认 " + esc(label) + (activeDefinitions[metric].approved_sql ? " · 特殊指标（SQL 定义）" : "") + (data.metric_units[metric].unit ? "（" + esc(data.metric_units[metric].unit) + "）" : "") + "</label></div>" +
     (metric === "gmv" && data.metric_units[metric].unit_source === "指标配置" ?
       '<label>本次金额单位<select id="gmv-unit">' + option("", "沿用配置 · " + data.metric_units[metric].unit) +
       ["元","GBP","USD","EUR","HKD","JPY"].map(u => option(u,u)).join("") + "</select></label>" : "") +
@@ -759,6 +760,10 @@ function showInput(data, useModel, dates) {
   const unavailable = document.createElement("details");
   for (const row of $("#rule-list").querySelectorAll(".rule")) {
     const head = row.querySelector(".rule-head"), settings = row.querySelector(".rule-settings");
+    const filter = activeDefinitions[row.dataset.metric].calculation?.filter;
+    const states = row.querySelector('[data-field="states"]');
+    if (filter === "numerator" && states)
+      states.closest("label").querySelector("span").firstChild.textContent = "分子状态（分母包含所有状态）";
     for (const label of row.querySelectorAll(".field-check")) {
       const field = label.querySelector("input").dataset.confirm;
       const control = row.querySelector('[data-field="' + field + '"]');
@@ -829,16 +834,16 @@ function showInput(data, useModel, dates) {
   function showPeriods(timeChanged = false) {
     const chosen = rulesFromForm(), months = new Set();
     const entries = Object.entries(chosen).map(([metric,rule]) => {
-      const field = rule.time_field || (metric === "conversion" ? "会话时间" : "");
+      const field = rule.time_field || (activeDefinitions[metric].calculation?.source === "sessions" ? "会话时间" : "");
       const dates = data.quality.dates[field]?.values || [];
-      const report = metric === "units" ? [] : period.report;
+      const report = activeDefinitions[metric].grain === "品类" ? [] : period.report;
       if (field) [...dates,...report].forEach(m=>months.add(m));
       else period.suggested.forEach(m=>months.add(m));
       if (!field) return "";
       const missing = dates.filter(m=>!report.includes(m));
       const extra = report.filter(m=>!dates.includes(m));
       return "<p>" + esc(activeLabels[metric] + " · " + field + "　" + (dates.join("、") || "无") +
-        (metric === "units" ? " · 品类报表没有月份列" : " · 仅明细 " + (missing.join("、") || "无") + " · 仅报表 " + (extra.join("、") || "无"))) + "</p>";
+        (activeDefinitions[metric].grain === "品类" ? " · 品类报表没有月份列" : " · 仅明细 " + (missing.join("、") || "无") + " · 仅报表 " + (extra.join("、") || "无"))) + "</p>";
     });
     $("#metric-periods").innerHTML = entries.join("");
     if (!Object.keys(chosen).length) period.suggested.forEach(m => months.add(m));
@@ -2073,6 +2078,8 @@ function setMetricList(metrics) {
 $("#add").disabled = true;
 api("/api/config").then(async (config) => {
   fields = config.fields;
+  metricExamples = config.examples;
+  metricFields = config.metric_fields;
   setMetricList(config.metrics);
   serverModel = config.model;
   agents = Array.isArray(config.agents) ? config.agents : [];
@@ -2102,7 +2109,7 @@ api("/api/config").then(async (config) => {
   $("#empty").textContent = "无法读取指标配置，请检查 metrics.json 并重新启动看板。";
 });
 
-// Approval sends only the opaque draft ID and explicit checks. Editing input
+// Approval reuses the server-side draft. Editing input
 // or closing the dialog invalidates even an in-flight generation response.
 {
   const dialog = $("#metric-dialog"), form = $("#metric-draft"), review = $("#metric-review");
@@ -2121,31 +2128,154 @@ api("/api/config").then(async (config) => {
   }
   const catalog = $("#catalog-dialog"), list = $("#catalog-list"), status = $("#catalog-status");
   const preview = $("#metric-preview"), sample = $("#metric-sample");
-  let entries = [], editing = null, template = null;
-  const local = $("#metric-template");
+  let entries = [], editing = null, special = false, preset = null;
 
-  function openEditor(item, resume = false) {
+  const setup = $("#metric-config");
+  const cfg = name => $("#cfg-" + name);
+  let configured = false;
+
+  function inputContext() {
+    if (!imported?.version || !selectedMonths().length) throw new Error("请先导入工作簿、确认映射并选择校验月份。");
+    return {path:imported.path, version:imported.version, document:imported.document, preview_digest:imported.preview_digest,
+      mapping:currentMapping(), months:selectedMonths()};
+  }
+
+  function readParts() {
+    return [...cfg("parts").querySelectorAll("[data-part]")].map(node => {
+      const type = node.querySelector("[data-kind]")?.value || cfg("type").value;
+      const value = node.querySelector("[data-value]").value;
+      if (type === "distinct") return {type, key:value};
+      return {type, field:value, ...(node.querySelector("[data-adjust]")?.checked ? {adjust:true} : {})};
+    });
+  }
+
+  function definition() {
+    const [first,second] = readParts();
+    const calculation = preset || {source:cfg("source").value, filter:cfg("filter").value,
+      ...(second ? {type:"ratio", numerator:first, denominator:second} : first)};
+    return {label:cfg("label").value, column:cfg("column").value, grain:cfg("grain").value,
+      unit:cfg("unit").value, precision:Number(cfg("precision").value), calculation, defaults:ruleValues(cfg("rules")),
+      tolerance:{absolute:Number(cfg("absolute").value),relative:Number(cfg("relative").value)},
+      materiality:Number(cfg("materiality").value)};
+  }
+
+  function summarize() {
+    const parts = readParts().map(p => p.type === "sum" ? "汇总" + p.field + (p.adjust ? "（按口径调整）" : "") : "计数 " + p.key);
+    if (preset?.numerator.event) parts[0] = "截至归属月末有正额退款的有效订单数";
+    if (preset) parts[1] = "有效订单数";
+    const rules = ruleValues(cfg("rules"));
+    cfg("summary").textContent = "定义预览 · 按" + cfg("grain").value + "分组 · " + parts.join(" ÷ ") +
+      " · " + cfg("filter").selectedOptions[0].text + " · " + Object.entries(rules).map(([key,val]) =>
+        fields[key].label.split("（")[0] + " " + (fields[key].options?.[String(val)] ?? val ?? "待填")).join(" · ");
+  }
+
+  function drawParts(parts, rules, filter) {
+    const source = cfg("source").value, session = source === "sessions";
+    const available = metricFields[source];
+    const type = cfg("type"), grain = cfg("grain");
+    grain.options[1].disabled = source !== "items";
+    if (source !== "items") grain.value = "月份";
+    type.options[0].disabled = session;
+    if (session && type.value === "sum") type.value = "distinct";
+    const ratio = type.value === "ratio";
+    cfg("filter").innerHTML = (session ? "" : option("states","筛选全部取数行",filter==="states")) +
+      option("all","不筛选",filter==="all") +
+      (ratio ? option("numerator",session ? "仅分子筛选成功会话" : "仅分子筛选状态",filter==="numerator") : "");
+    cfg("parts").innerHTML = (ratio ? ["分子","分母"] : [""]).map((label,i) => {
+      const part = parts[i] || {};
+      const kind = session ? "distinct" : ratio ? part.type || (i ? "distinct" : "sum") : type.value;
+      const column = part.key || part.field;
+      const names = available[kind];
+      const field = names.includes(column) ? column : names[0];
+      return '<div class="rule-fields" data-part>' + (ratio ? '<label>'+label+'类型<select data-kind>' +
+        (session ? "" : option("sum","求和",kind==="sum")) + option("distinct","去重计数",kind==="distinct") + '</select></label>' : "") +
+        '<label>'+label+(kind==="sum"?"取数字段":"去重键")+'<select data-value>' +
+        names.map(name=>option(name,name,name===field)).join("") + '</select></label>' +
+        (field==="商品金额" ? '<label class="check"><input type="checkbox" data-adjust '+(part.adjust?"checked":"")+'>按 GMV 口径调整金额</label>' : "") + '</div>';
+    }).join("");
+    const keys = session ? ["deduplicate"] : ["time_field","deduplicate"];
+    if (cfg("filter").value !== "all") keys.push(...(session ? ["success","all_sessions"] : ["states"]));
+    if (readParts().some(p=>p.adjust)) keys.push("deduct_discount","include_shipping","refund_cutoff");
+    if (grain.value==="品类") keys.push("category_source");
+    cfg("rules").innerHTML = keys.map(key=>ruleField(key,rules[key] ?? "")).join("");
+    if (cfg("filter").value==="numerator" && !session)
+      cfg("rules").querySelector('[data-field="states"]').closest("label").querySelector("span").firstChild.textContent = "分子状态（用顿号分隔）";
+    summarize();
+  }
+
+  function defaults(base = "gmv") {
+    const source = $("#rule-list .rule[data-metric=" + base + "]");
+    const values = source ? ruleValues(source) : {};
+    return {time_field:"下单时间",states:[],deduplicate:true,category_source:"items",all_sessions:true,
+      ...Object.fromEntries(Object.entries(values).filter(([,v])=>v!=null)),refund_cutoff:values.refund_cutoff || "none",
+      deduct_discount:values.deduct_discount ?? false,include_shipping:values.include_shipping ?? false};
+  }
+
+  function fillConfig(item = {}) {
+    const calc = item.calculation || {type:"sum", source:"orders", filter:"states"};
+    for (const key of ["label","column","unit","grain","precision","materiality","type","source","absolute","relative"]) {
+      const node = cfg(key);
+      node.value = item[key] ?? calc[key] ?? item.tolerance?.[key] ?? (node.options ? node.options[0].value : node.defaultValue);
+    }
+    const rules = defaults(calc.numerator?.event ? "orders" : "gmv");
+    if (!editing && !item.id && cfg("example").value === "aov" && rules.states?.length) item = {...item,defaults:rules};
+    preset = calc.dedup_scope === "eligible" ? calc : null;
+    if (preset?.numerator.event && !editing && !item.id && rules.states.length)
+      item = {...item, defaults:{time_field:rules.time_field,states:rules.states,deduplicate:true}};
+    cfg("tip").textContent = preset?.numerator.event ?
+      "按订单归属月统计。分子只计月末前（含当日）存在正额退款的有效订单，每单计一次。分母为当月有效订单数。需映射退款记录。" :
+      preset ? "有效订单的成交金额 ÷ 有效订单数。开启去重时，先筛选月份和状态，再按月份、订单号及参与计算的金额列去重。" :
+      "仅在本机计算。请核对归月、状态、单位和金额调整。比率以小数存储，审批前会校验当前工作簿。";
+    drawParts(calc.numerator ? [calc.numerator,calc.denominator] : [calc], {...rules,...item.defaults}, calc.filter);
+    lockPreset();
+  }
+
+  function lockPreset() {
+    for (const node of setup.querySelectorAll("#cfg-source,#cfg-type,#cfg-grain,#cfg-filter,#cfg-parts select,#cfg-parts input"))
+      node.disabled = !!preset;
+    const dedup = cfg("rules").querySelector('[data-field="deduplicate"]');
+    if (dedup) dedup.disabled = !!preset?.numerator.event;
+  }
+
+  function selectDefinition(item) {
+    resetReview();
+    const mode = cfg("example").value;
+    special = mode === "repurchase_rate";
+    configured = !special && mode !== "sql";
+    setup.hidden = setup.disabled = !configured;
+    $("#metric-special").hidden = !special;
+    $("#metric-model-fields").hidden = configured || special;
+    for (const el of $("#metric-model-fields").querySelectorAll("input,select,textarea"))
+      el.disabled = configured || special;
+    generate.textContent = configured ? "校验并提交草稿" : special ? "生成待审核 SQL" : "发送并起草 SQL";
+    if (configured) fillConfig(item || metricExamples[mode] || {});
+    if (special) {
+      const rule = item?.source_rule || defaults("orders");
+      $("#repurchase-rules").innerHTML = ["time_field","states"].map(key=>ruleField(key,rule[key])).join("");
+    }
+  }
+  cfg("example").onchange = () => selectDefinition();
+  setup.onchange = event => {
+    if (event.target.matches("#cfg-source,#cfg-grain,#cfg-type,#cfg-filter,[data-kind],[data-value],[data-adjust]")) {
+      drawParts(readParts(), {...defaults(), ...ruleValues(cfg("rules"))}, cfg("filter").value);
+    }
+    summarize();
+    resetReview();
+  };
+  setup.oninput = summarize;
+
+
+  function openEditor(item, resume = false, configMode = !!item?.calculation) {
     catalog.close();
     resetReview();
     form.reset();
     editing = item?.key && item.version ? {key:item.key, version:item.version} : null;
     $("#metric-title").textContent = resume ? "审核指标草稿" : editing ? "修订指标" : "新增指标";
-    template = item?.template;
-    local.hidden = !template;
-    $("#metric-model-fields").hidden = !!template;
-    for (const control of $("#metric-model-fields").querySelectorAll("input,select,textarea")) control.disabled = !!template;
-    generate.textContent = template ? "在本机生成待审核 SQL" : "发送并起草 SQL";
-    if (template) {
-      const base = template === "aov" ? "gmv" : "orders";
-      const source = $("#rule-list .rule[data-metric='"+base+"']");
-      const rule = item.source_rule || (source ? ruleValues(source) : {time_field:"下单时间",states:["已支付"],
-        deduplicate:true,deduct_discount:false,include_shipping:false,refund_cutoff:"month_end"});
-      const keys = base === "gmv" ? ["time_field","states","deduplicate","deduct_discount","include_shipping","refund_cutoff"] : ["time_field","states"];
-      local.innerHTML = "<h3>"+esc(item.label)+"</h3><p>"+esc(item.formula)+
-        "</p><p>仅在本机起草。审批后使用此处确认的固定规则，变更时请修订。"+
-        (base === "gmv" ? "请核对 GMV 和有效订单数是否使用相同的归月、状态和去重规则。" : "每笔订单按订单号去重。")+
-        '</p><div class="rule-fields">'+keys.map(key=>ruleField(key,rule[key] ?? "")).join("")+"</div>";
-    }
+    const calc = item?.calculation;
+    cfg("example").value = item?.special || (calc?.dedup_scope === "eligible" ?
+      (calc.numerator.event ? "refund_rate" : "aov") : configMode ? "" : "sql");
+    cfg("example").disabled = !!editing || resume;
+    selectDefinition(item);
     for (const key of ["label", "description", "grain", "column", "owner", "frequency"]) {
       if (item?.[key]) form.elements.namedItem(key).value = item[key];
     }
@@ -2154,7 +2284,9 @@ api("/api/config").then(async (config) => {
   }
   function showDraft(result) {
     draft = result;
-    $("#metric-sql").textContent = draft.sql;
+    $("#metric-review-title").textContent = configured ? "审核指标定义" : "审核 SQL 全文";
+    $("#metric-sql-note").hidden = configured;
+    $("#metric-sql").textContent = configured ? draft.description : draft.sql;
     for (const [key, text] of Object.entries(draft.checks)) {
       const label = document.createElement("label"), box = document.createElement("input");
       label.className = "check";
@@ -2165,6 +2297,8 @@ api("/api/config").then(async (config) => {
     }
     preview.disabled = !imported;
     sample.textContent = imported ? "仅在本机试算，不生成稽核记录。" : "请先导入工作簿，再从指标字典继续审核并试算。";
+    if (result.preview) sample.innerHTML = "已核验 " + result.preview.count + " 组 · 最多展示前 10 组" +
+      table(["分组","试算值"],result.preview.sample.map(row=>cells(row)));
     message.textContent = result.operation + " · 草稿自生成起保留 30 分钟，尚未写入配置。";
     review.hidden = false;
     review.scrollIntoView({block:"nearest"});
@@ -2185,7 +2319,7 @@ api("/api/config").then(async (config) => {
   };
   function description(item) {
     const rule = item.review ? Object.values(item.review).join(" · ") : item.formula;
-    const missing = item.template === "repurchase_rate" && imported && !imported.layout["03"]?.fields.user_id;
+    const missing = item.special === "repurchase_rate" && imported && !imported.layout["03"]?.fields.user_id;
     const rows = [["定义",item.description],["计算口径",rule],["粒度",item.grain],["单位",item.unit],
       ["精度",item.precision == null ? "" : "原值小数 "+item.precision+" 位"],["数据来源",item.sources?.join("；")],
       ["负责人",item.owner || "未指定"],["更新频率",item.frequency || "随导入重算"],
@@ -2198,18 +2332,28 @@ api("/api/config").then(async (config) => {
     const filter = $("#catalog-filter").value, search = $("#catalog-search").value.trim().toLowerCase();
     const action = (type, text, revision="") => '<button type="button" data-action="' + type +
       '" data-revision="' + esc(revision) + '">' + text + '</button>';
-    list.innerHTML = entries.map((item,i) => {
-      if ((filter && item.status !== filter) || ![item.label,item.column].join(" ").toLowerCase().includes(search)) return "";
+    // Keep concurrent revisions accessible under a single metric name.
+    const groups = new Map();
+    entries.forEach((item,i) => {
+      if ((filter && item.status !== filter) || ![item.label,item.column].join(" ").toLowerCase().includes(search)) return;
+      const name = (item.label || item.key).trim().toLowerCase();
+      if (!groups.has(name)) groups.set(name, []);
+      groups.get(name).push(i);
+    });
+    list.innerHTML = [...groups.values()].map(([i,...drafts]) => {
+      const item = entries[i];
       const pending = item.status === "draft", disabled = item.status === "disabled";
       const history = [...(item.history || [])].reverse();
       const controls = item.builtin ? "" : pending ?
-        (item.id ? action("resume","继续审核") + action("discard","丢弃草稿") : action("redraft",item.template ? "确认口径并审核" : "重新起草")) :
+        (item.id ? action("resume","继续审核") + action("discard","丢弃草稿") : action("redraft","重新起草")) :
         action("edit","修订计算规则") + action("toggle",disabled ? "重新启用" : "停用");
       return '<details data-entry="' + i + '"><summary><strong>' + esc(item.label || item.key) + '</strong><small>' +
-        esc([item.builtin ? "内置" : item.operation || (item.template ? "本地模板" : "自定义"),item.grain,item.column,pending ? "" : "v"+item.revision]
+        esc([item.builtin ? "内置" : item.sql ? "特殊指标（SQL 定义）" : "配置指标",item.grain,item.column,pending ? "" : "v"+item.revision]
           .filter(Boolean).join(" · ")) + '</small><span class="badge ' + (pending ? "notice" : disabled ? "warn" : "ok") + '">' +
         (pending ? "待审核" : disabled ? "已停用" : "已启用") + "</span></summary>" + description(item) +
         '<div class="catalog-actions">' + controls + '</div>' +
+        drafts.map(index => '<div class="catalog-actions" data-entry="' + index + '">待审核 · ' +
+          esc(entries[index].operation) + action("resume","继续审核") + action("discard","丢弃草稿") + '</div>').join("") +
         history.map(prior => '<details><summary>v' + esc(prior.revision || 1) + " · " + esc(prior.label) + " · " +
           esc(prior.operation || "初始版本") + " · " + esc(prior.column) + " · " + esc(prior.updated ? localTime(prior.updated) : "") +
           "</summary>" + description(prior) + action("restore","恢复此计算规则并审核",prior.revision || 1) + "</details>").join("") +
@@ -2221,16 +2365,15 @@ api("/api/config").then(async (config) => {
     status.textContent = "正在读取本地指标…";
     try {
       const data = await api("/api/metrics");
-      entries = [...data.drafts, ...data.metrics.filter(m=>!m.template || m.status!=="draft" ||
-        !data.drafts.some(d=>d.template===m.template))];
+      entries = [...data.metrics, ...data.drafts];
       renderCatalog();
-      status.textContent = note || "共 " + entries.length + " 项 · 展开查看计算规则与版本，草稿仅在本次服务中保留 30 分钟。";
+      status.textContent = note || "共 " + data.metrics.length + " 项 · " + data.drafts.length + " 份草稿 · 展开查看计算规则与版本，草稿仅在本次服务中保留 30 分钟。";
     } catch (error) { status.textContent = error.message; }
   }
   $("#manage-metrics").onclick = () => { catalog.showModal(); loadCatalog(); };
   $("#catalog-filter").onchange = $("#catalog-search").oninput = renderCatalog;
   $("#catalog-close").onclick = () => catalog.close();
-  $("#catalog-add").onclick = () => openEditor(null);
+  $("#catalog-add").onclick = () => openEditor(null,false,true);
   list.onclick = async event => {
     const button = event.target.closest("button[data-action]");
     if (!button) return;
@@ -2263,10 +2406,12 @@ api("/api/config").then(async (config) => {
     resetReview();
     const request = version;
     generate.disabled = true;
-    message.textContent = "正在起草并检查 SQL…";
+    message.textContent = configured ? "正在校验字段和各组取数…" : "正在起草并检查 SQL…";
     try {
       const result = await api("/api/metrics/draft", {...Object.fromEntries(new FormData(form)), ...editing,
-        ...(template ? {template,source_rule:{deduplicate:true,...ruleValues(local)}} : cloudConfig ? {cloud: cloudConfig} : {})});
+        ...(configured ? {definition:definition(),input:inputContext()} :
+          special ? {special:"repurchase_rate",source_rule:{deduplicate:true,...ruleValues($("#repurchase-rules"))}} :
+          cloudConfig ? {cloud: cloudConfig} : {})});
       if (request !== version) return;
       showDraft(result);
     } catch (error) {
@@ -2285,18 +2430,51 @@ api("/api/config").then(async (config) => {
     for (const el of dialog.querySelectorAll("input,button,textarea,select")) el.disabled = true;
     message.textContent = "正在复核并备份配置…";
     try {
-      const result = await api("/api/metrics/approve", {id: draft.id, confirmed});
+      const context = configured || (imported?.version && selectedMonths().length) ? inputContext() : null;
+      const column = draft.column, targetRole = draft.grain === "月份" ? "07" : "08";
+      const previousColumn = editing && entries.find(entry=>entry.key===editing.key && !entry.id)?.column;
+      const result = await api("/api/metrics/approve", {id: draft.id, confirmed, ...(configured ? {input:context} : {})});
       form.reset();
       resetReview();
       editing = null;
+      selectDefinition();
       $("#metric-title").textContent = "新增指标";
       message.textContent = "已批准 v" + result.revision + (result.status === "disabled" ? "，仍为停用状态" : "") +
         "。备份位于 " + result.backup + "。请重新导入工作簿。";
+      if (context) {
+        try {
+          const mapping = {...context.mapping};
+          // Preserve manual mappings and add the new column only for a unique header match.
+          for (const role of ["07","08"]) {
+            const item = mapping[role];
+            if (!item) { delete mapping[role]; continue; }
+            const headers = imported.catalog.find(sheet=>sheet.name===item.sheet)?.headers[item.header-1] || [];
+            const columns = {...item.fields};
+            if (previousColumn && previousColumn !== column) delete columns[previousColumn];
+            const found = headers.flatMap((name,index)=>String(name).trim()===column ? [index+1] : []);
+            if (found.length===1 && !Object.values(columns).includes(found[0]) && targetRole===role)
+              columns[column] = found[0];
+            mapping[role] = {...item,fields:columns};
+          }
+          const data = await api("/api/import", {path:context.path,document:context.document,
+            preview_digest:context.preview_digest,mapping});
+          showInput({...data,batch:imported.batch}, false, await previousConfirmations(data).catch(()=>({})));
+          message.textContent = "已批准 v" + result.revision + (result.status==="disabled" ? "，仍为停用状态。" :
+            "，已更新指标列表。请重新核对报表映射、期间和勾选项。");
+        } catch (error) {
+          message.textContent = "已批准，重新读入失败。请手动导入。" + error.message;
+        }
+      }
     } catch (error) {
       message.textContent = error.message;
     } finally {
       saving = false;
       for (const el of dialog.querySelectorAll("input,button,textarea,select")) el.disabled = false;
+      setup.disabled = !configured;
+      for (const control of $("#metric-model-fields").querySelectorAll("input,select,textarea"))
+        control.disabled = configured || special;
+      cfg("example").disabled = !!editing || !!draft?.id;
+      if (configured) lockPreset();
       checks.onchange();
     }
   };
