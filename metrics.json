@@ -66,28 +66,28 @@
     "all_sessions": {"label": "分母包含所有会话", "type": "boolean", "must_be": true, "options": {"true": "是", "false": "否"}},
     "category_source": {"label": "品类来源", "type": "string", "options": {"products": "标准商品表", "items": "订单明细表"}}
   },
-  "templates": {
+  "examples": {
     "aov": {
-      "label": "客单价", "column": "客单价", "unit": "元", "precision": 2,
-      "description": "每笔有效订单的平均成交金额。",
-      "formula": "同月 GMV ÷ 有效订单数，两项使用相同的归月、状态和去重规则。",
-      "required": {"03": ["order_id", "订单状态", "商品金额"]}
+      "label": "客单价", "column": "客单价", "grain": "月份", "unit": "元", "precision": 2,
+      "calculation": {"type": "ratio", "source": "orders", "filter": "states", "dedup_scope": "eligible",
+                      "numerator": {"type": "sum", "field": "商品金额", "adjust": true},
+                      "denominator": {"type": "distinct", "key": "order_id"}},
+      "defaults": {"time_field": "下单时间", "states": ["Completed"], "deduplicate": true,
+                   "deduct_discount": false, "include_shipping": false, "refund_cutoff": "none"},
+      "tolerance": {"absolute": 0, "relative": 0}, "materiality": 0
     },
     "refund_rate": {
-      "label": "退款率", "column": "退款率", "unit": "%", "precision": 6,
-      "description": "有效订单中发生退款的订单占比。",
-      "formula": "截至订单所属月末有正额退款的有效订单数 ÷ 当月有效订单数，每单只计一次。",
-      "required": {"03": ["order_id", "订单状态"], "05": ["order_id", "退款时间", "退款金额"]}
-    },
-    "repurchase_rate": {
-      "label": "复购率", "column": "复购率", "unit": "%", "precision": 6,
-      "description": "当月购买用户中多次下单的用户占比。",
-      "formula": "当月有至少两笔不同有效订单的用户数 ÷ 当月购买用户数，按用户 ID 去重。",
-      "required": {"03": ["order_id", "订单状态", "user_id"]}
+      "label": "退款率", "column": "退款率", "grain": "月份", "unit": "%", "precision": 6,
+      "calculation": {"type": "ratio", "source": "orders", "filter": "states", "dedup_scope": "eligible",
+                      "numerator": {"type": "distinct", "key": "order_id", "event": "positive_refund_month_end"},
+                      "denominator": {"type": "distinct", "key": "order_id"}},
+      "defaults": {"time_field": "下单时间", "states": ["已支付"], "deduplicate": true},
+      "tolerance": {"absolute": 0, "relative": 0}, "materiality": 0
     }
   },
   "metrics": {
     "gmv": {
+      "calculation": {"type": "sum", "source": "orders", "filter": "states", "field": "商品金额", "adjust": true},
       "unit": "元",
       "label": "月度 GMV",
       "description": "按月汇总有效订单的成交金额。",
@@ -118,6 +118,7 @@
       "next_check": "先核对报表使用的订单状态、金额字段和退款截止日，再用同一个月的订单明细追查差额。"
     },
     "orders": {
+      "calculation": {"type": "distinct", "source": "orders", "filter": "states", "key": "order_id"},
       "unit": "单",
       "label": "有效订单数",
       "description": "每月符合状态要求的订单数。",
@@ -141,6 +142,9 @@
       "next_check": "取一个有偏差的月份，逐项对照报表的日期字段、有效状态和 COUNT 使用的订单键。"
     },
     "conversion": {
+      "calculation": {"type": "ratio", "source": "sessions", "filter": "numerator",
+                      "numerator": {"type": "distinct", "key": "session_id"},
+                      "denominator": {"type": "distinct", "key": "session_id"}},
       "unit": "%",
       "label": "下单转化率",
       "description": "当月成功下单的会话占比。",
@@ -161,6 +165,7 @@
       "next_check": "分别提取报表分子和分母，核对成功事件、会话去重键和访问范围。"
     },
     "units": {
+      "calculation": {"type": "sum", "source": "items", "filter": "states", "field": "数量"},
       "unit": "件",
       "label": "品类销量",
       "description": "所选期间各品类的成交件数。",
