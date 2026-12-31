@@ -168,6 +168,145 @@ def verify_templates(call, confirm, rejected):
     assert current()["precision"] == 2 and current()["owner"] == "测试人员" and current()["source_rule"] == gmv
 
 
+def verify_eligible_ratios():
+    import audit
+    import metric_drafts as drafts
+    from copy import deepcopy
+
+    # 首行不合格、相同有效行和同单不同金额，能区分先筛选与先取首行。
+    book = {"months": ["2026-02"], "sources": {"orders": [
+        ["o1", "2026-02-01", None, "作废", 170, 0, 0, "a"],
+        ["o1", "2026-02-02", None, "已支付", 50, 5, 1, "a"],
+        ["o1", "2026-02-03", None, "已支付", 50, 5, 1, "a"],
+        ["o1", "2026-02-04", None, "已支付", 60, 5, 1, "a"],
+        ["o2", "2026-02-05", None, "已支付", 20, 0, 0, "a"]],
+        "refunds": [["1", "o1", "2026-02-28", 5], ["2", "o1", "2026-02-25", 2],
+                    ["3", "o2", "2026-03-01", 10], ["4", "o2", "2026-02-24", 0]]}}
+    orders = dict(time_field="下单时间", states=["已支付"], deduplicate=True)
+    gmv = dict(orders, deduct_discount=True, include_shipping=True, refund_cutoff="month_end")
+    with closing(audit.make_db(book)) as db:
+        for key, rule, expected in (("aov", gmv, 36), ("aov", dict(gmv, deduplicate=False), 36.75),
+                                    ("refund_rate", orders, 0.5)):
+            spec = drafts.configured_spec(dict(audit.REGISTRY["examples"][key], defaults=rule))
+            sql = audit.configured_query(spec, rule, book["months"])
+            assert audit.query(db, sql) == {"2026-02": expected}
+            for kind in ("detail", "lineage"):
+                sql = audit.configured_query(spec, rule, book["months"], **{kind: True})
+                assert sum(row[-1] for row in db.execute(sql)) == expected
+
+    registry = deepcopy(audit.REGISTRY)
+    metrics = registry["metrics"]
+    for key in ("aov", "refund_rate", "repurchase_rate"):
+        spec = metrics[key]
+        spec.pop("calculation", None)
+        spec.pop("special", None)
+        spec.pop("defaults", None)
+        spec.update(template=key, sql=spec.get("sql", "SELECT 1"))
+    metrics["refund_rate"].update(status="disabled", label="已停用退款率")
+    history = deepcopy(metrics["aov"])
+    registry["metric_history"] = {"aov": [deepcopy(history)]}
+    drafts.upgrade(registry)
+    assert registry["metric_history"]["aov"] == [history]
+    assert "sql" not in metrics["aov"] and metrics["aov"]["defaults"] == history["source_rule"]
+    assert metrics["repurchase_rate"]["special"] == "repurchase_rate"
+    assert "refund_rate" not in audit.active(metrics) and metrics["refund_rate"]["label"] == "已停用退款率"
+    assert metrics["refund_rate"]["calculation"]["numerator"]["event"] == "positive_refund_month_end"
+    missing = audit.load_input("fixture.xlsx")
+    msg = "缺少退款记录，可在工作表映射中指定。"
+    assert audit.workbook_readiness(missing)["refund_rate"]["source"] == msg
+    result = audit.run_audit(missing, {"refund_rate": orders}, "source")["metrics"]["refund_rate"]
+    assert result["blocked"] == msg and "rows" not in result
+    pending = drafts.prepare(drafts.draft_fields(metrics["refund_rate"]))
+    try:
+        drafts.preview({"id": pending["id"]}, missing)
+        raise AssertionError("缺表不能试算退款率")
+    except ValueError as error:
+        assert str(error) == "请先映射 05 表及字段 order_id、退款时间、退款金额。"
+    finally:
+        drafts.discard({"id": pending["id"]})
+
+
+def verify_configured(call, rejected):
+    path = str(Path("configured.xlsx").resolve())
+    with closing(Workbook()) as book:
+        orders = book.active
+        orders.title = "订单主表"
+        orders.append(["order_id", "下单时间", "订单状态", "商品金额", "用户ID", "运费"])
+        for row in [("a", "Completed", 10, "u"), ("b", "Completed", 20, "u"), ("c", "Returned", 60, "v")]:
+            orders.append([row[0], "2026-01-01", *row[1:], 0])
+        monthly = book.create_sheet("月报")
+        refunds = book.create_sheet("05_退款")
+        refunds.append(["order_id", "退款时间", "退款金额"])
+        refunds.append(["c", "2026-01-31", 2])
+        refunds.append(["c", "2026-01-31", 1])
+        refunds.append(["b", "2026-02-01", 3])
+        refunds.append(["a", "2026-01-20", 0])
+        monthly.append(["月份", "按单均价", "退货占比", "购买人数"])
+        monthly.append(["2026-01", 30, 1, 2])
+        book.save(path)
+
+    def context():
+        data = call("import", {"path": path})
+        return {"path": path, "version": data["version"], "months": data["months"]}, data
+
+    def approve(item, source):
+        return call("metrics/approve", {"id": item["id"], "confirmed": dict.fromkeys(item["checks"], True),
+                                        "input": source})
+
+    examples = call("config")["examples"]
+    # This fixture's comparison population includes returned orders as well as completed orders.
+    assert examples["refund_rate"]["calculation"]["numerator"]["event"] == "positive_refund_month_end"
+    examples["refund_rate"]["defaults"]["states"] = ["Completed", "Returned"]
+    spec = {**examples["aov"], "label": "按单均价", "column": "按单均价"}
+    source, _ = context()
+    calc = spec["calculation"]
+    for change in ({"type": "formula"}, {"sql": "SELECT 1"}, {"denominator": {"type": "sum", "field": "运费"}},
+                   {"numerator": {"type": "sum", "field": "虚构金额"}},
+                   {"numerator": {"type": "sum", "field": "订单状态"}}):
+        rejected("metrics/draft", {"definition": {**spec, "calculation": {**calc, **change}}, "input": source})
+    rejected("metrics/draft", {"definition": {**spec, "defaults": {**spec["defaults"], "deduct_discount": True}},
+                               "input": source})
+    users = {"type": "distinct", "source": "orders", "filter": "states", "key": "user_id"}
+    keys = []
+    for definition in (spec, {**examples["refund_rate"], "label": "退货占比", "column": "退货占比"},
+                       {**spec, "calculation": users, "defaults": {"time_field": "下单时间", "states": ["Completed"],
+                        "deduplicate": True}, "label": "购买人数", "column": "购买人数", "unit": "人", "precision": 0}):
+        source, before = context()
+        item = call("metrics/draft", {"definition": definition, "input": source})
+        assert "sql" not in item and item["preview"]["count"] == 1
+        assert call("metrics/preview", {**source, "id": item["id"]}) == item["preview"]
+        assert call("config")["metrics"] == before["metrics"]
+        rejected("metrics/approve", {"id": item["id"], "confirmed": {}, "input": source})
+        rejected("metrics/approve", {"id": item["id"], "confirmed": dict.fromkeys(item["checks"], True),
+                                     "input": {**source, "version": "stale"}})
+        keys.append(approve(item, source)["key"])
+    source, data = context()
+    rules = {key: data["rules"][key] for key in keys}
+    result = call("run", {**source, "rules": rules, "mode": "excel", "confirmed_fields": rules})
+    for key, expected in zip(keys, [15, 1/3, 1]):
+        metric = result["metrics"][key]
+        row, = metric["rows"]
+        assert row["expected"] == expected and row["status"] == "数值偏差", row
+        assert any(t["matched"] for t in metric["trials"]) and row["drilldown"]["items"]
+        assert row["distribution"]["dimensions"]["订单状态"]["values"]
+        exported = call("group-export", {"run_id": result["id"], "metric": key, "bucket": "2026-01", "confirm": True})
+        assert Path(exported["path"]).is_file()
+
+    def identity():
+        item = next(m for m in call("metrics")["metrics"] if m["key"] == keys[0])
+        return {"key": item["key"], "version": item["version"]}
+
+    revised = {**spec, "precision": 3, "materiality": 100, "tolerance": {"absolute": 1, "relative": 0.1}}
+    change = call("metrics/draft", {**identity(), "definition": revised, "input": source})
+    assert approve(change, source)["revision"] == 2
+    source, data = context()
+    assert data["thresholds"][keys[0]] == {"absolute": "1", "relative": "0.1", "materiality": "100"}
+    frozen = call(f"history/{result['id']}")
+    assert frozen["metric_snapshot"] == result["metric_snapshot"] and frozen["metrics"] == result["metrics"]
+    assert next(m for m in frozen["metric_snapshot"] if m["key"] == keys[0])["revision"] == 1
+    assert approve(call("metrics/restore", {**identity(), "revision": 1}), source)["revision"] == 3
+
+
 def exercise():
     import audit
     import model
@@ -412,6 +551,8 @@ def exercise():
                     assert audit.run_definitions(nested)[approved["key"]]["sql_hash"] == audit.fingerprint(sql)
                 ask.reset_mock()
                 verify_templates(call, confirm, rejected)
+                verify_eligible_ratios()
+                verify_configured(call, rejected)
                 ask.assert_not_called()
         finally:
             http.shutdown()
