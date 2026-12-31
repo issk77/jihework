@@ -51,9 +51,11 @@ def custom_query(metric, *, membership=False):
 
 
 def projection(book, metric, rule, extra=(), *, count_items=False):
-    if metric not in audit.BUILTINS:
+    calc = audit.DEFINITIONS[metric].get("calculation")
+    if calc:
+        role = audit.config.ROLES[calc["source"]]
+    else:
         return custom_query(metric)
-    role = {"conversion": "06", "units": "04"}.get(metric, "03")
     sql = audit.compile_query(metric, rule, book["months"], extra, lineage=True, count_items=count_items,
                               policy=book.get("item_policy", {}).get(metric))
     return role, rule.get("time_field", "会话时间"), sql
@@ -138,7 +140,7 @@ def attach(db, book, metric, rule, result):
     for bucket in rows.keys() & trials.keys():
         plans.setdefault(trials[bucket][0], set()).add(bucket)
     groups = {key: defaultdict(lambda: defaultdict(lambda: [Decimal(0), 0, Decimal(0), 0])) for key in rows}
-    labels = categories(book) if metric in ("orders", "gmv") else {}
+    labels = categories(book) if audit.DEFINITIONS[metric].get("calculation", {}).get("source") == "orders" else {}
     for title, keys in plans.items():
         _, alternative, extra, _ = trials[next(iter(keys))] if title else (None, rule, (), None)
         idx = 2 if title else 0
@@ -256,7 +258,7 @@ def export(directory, base, run, metric, bucket, candidate_index=0):
     rule = run["rules"][metric]
     book, _ = audit.isolate_rows(base, run["issues"], run["isolation"]["conditions"])
     if (base["source_hash"] != run["source_hash"] or
-            (metric not in audit.BUILTINS and result["sql"] != audit.DEFINITIONS[metric]["sql"])):
+            (metric not in audit.BUILTINS and result["sql"] != audit.compile_query(metric, rule, run["months"]))):
         raise ValueError("源数据已变化，请重新运行。")
     alternatives = row.get("alternatives", [])
     if type(candidate_index) is not int or not 0 <= candidate_index <= len(alternatives):
