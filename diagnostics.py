@@ -107,10 +107,12 @@ def source_index(book, key, rows, rule):
     found = defaultdict(list)
     if not wanted:
         return found
-    roles = {"orders": ["03"], "gmv": ["03", "05", "04"], "units": ["04", "03"],
-             "conversion": ["06"]}.get(key, [])
-    if key == "gmv" and not book.get("item_policy", {}).get(key):
-        roles.remove("04")
+    calc = audit.DEFINITIONS[key].get("calculation", {})
+    roles = {"orders": ["03"], "items": ["04", "03"], "sessions": ["06"]}.get(calc.get("source"), [])
+    if "refund_cutoff" in rule:
+        roles.append("05")
+        if book.get("item_policy", {}).get(key):
+            roles.append("04")
     for role in roles:
         table, columns = audit.SOURCES[role]
         if table not in book["sources"]:
@@ -122,7 +124,7 @@ def source_index(book, key, rows, rule):
             if entity in wanted and len(found[entity]) < 12:
                 sheet, number = audit.layout.location(mapping["sheet"], n)
                 found[entity].append((role, {**mapping, "sheet": sheet}, number, dict(zip(columns, row))))
-    if key == "units" and rule["category_source"] == "products":
+    if rule.get("category_source") == "products":
         products = defaultdict(list)
         for entity, entries in found.items():
             for role, _, _, values in entries:
@@ -159,7 +161,7 @@ def deviation_locations(book, rules, results):
                 for role, mapping, n, values in index[item["id"]]:
                     if role == "06" and str(values["会话时间"])[:7] != bucket:
                         continue
-                    if role in ("02", "04") and key == "units":
+                    if role in ("02", "04") and spec["grain"] == "品类":
                         categories = {values.get("标准品类") or "未映射品类"}
                         if role == "02" or rule["category_source"] == "items":
                             categories = {values.get("品类") or "未映射品类"}
@@ -170,7 +172,9 @@ def deviation_locations(book, rules, results):
                     fields = {"02": ["品类"], "03": ["订单状态", rule.get("time_field"), "支付时间"],
                               "04": ["品类", "数量"] if key == "units" else ["行金额"],
                               "05": ["退款时间", "退款金额"], "06": ["会话结果", "会话时间"]}[role]
-                    if key == "gmv" and role == "03":
+                    if key not in audit.BUILTINS and role in ("03", "04"):
+                        fields = (fields if role == "03" else ["品类"]) + spec["required"].get(role, [])
+                    if "refund_cutoff" in rule and role == "03":
                         fields.extend(["商品金额", "优惠金额", "运费"])
                     names = [f for f in dict.fromkeys(fields) if f in mapping["fields"] and values.get(f) is not None]
                     if not names:
@@ -181,7 +185,7 @@ def deviation_locations(book, rules, results):
                                    "file": filename(book, sheet), "sheet": sheet, "row": n,
                                    "cell": "、".join(cells), "field": "、".join(names),
                                    "value": "、".join(str(values[f]) for f in names),
-                                   "basis": f'按{"会话" if key == "conversion" else "订单及商品" if role == "02" else "订单"}关联，'
+                                   "basis": f'按{"会话" if role == "06" else "订单及商品" if role == "02" else "订单"}关联，'
                                             f'该 ID 的{drill["measure"]}为 {item["value"]}。{drill["note"]}'})
     return traces
 
