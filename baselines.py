@@ -82,7 +82,7 @@ def mismatch(old, current, key, *, history=False):
     prior = definitions(old)[key]
     if reason := policy_change(prior, spec):
         return reason
-    if not same_version(prior, spec) or (key not in audit.BUILTINS and prior["sql_hash"] != spec["sql_hash"]):
+    if not same_version(prior, spec) or ("calculation" not in spec and key not in audit.BUILTINS and prior["sql_hash"] != spec["sql_hash"]):
         return "口径变更，不参与数值漂移比较。"
     if history or old.get("frozen"):
         return scope_change(old, current)
@@ -209,7 +209,7 @@ def generate(cloud, db, book, rules, results, isolation):
         if policy := book.get("item_policy", {}).get(key):
             metric["exclude_item_sql"] = audit.excluded_sql(policy)
         if key not in audit.BUILTINS:
-            metric["approved_sql"] = spec["sql"]
+            metric["approved_sql"] = audit.compile_query(key, rule, book["months"])
     task = {"metrics": metrics, "months": book["months"], "file_digest": book["file_digest"],
             "schema": {**tables, "audit_periods": {"month": "TEXT"}}, "data": data}
     context = f"「{book['name']}」"
