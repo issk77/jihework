@@ -51,6 +51,10 @@ def split_states(text):
 
 def extract(metric, proof, document):
     """Competing statements are surfaced for review, never decided by match order."""
+    if defaults := DEFINITIONS[metric].get("defaults"):
+        source = proof[document]
+        return {key: {"state": "已识别", "value": value, "cell": source["cell"], "quote": source["text"]}
+                for key, value in defaults.items()}
     if not DEFINITIONS[metric]["rule_fields"]:
         return {}
     fields = {}
@@ -78,7 +82,7 @@ def extract(metric, proof, document):
             phrase = phrase.strip()
             if not phrase or re.search(r"废止|早期版本|旧版|历史口径|曾按|待确认|待补充|未明确", phrase):
                 continue
-            if name in ("月份归属", document) and metric != "conversion":
+            if name in ("月份归属", document) and "time_field" in DEFINITIONS[metric]["rule_fields"]:
                 for date in re.findall(r"(?<!不)(?:按|以)\s*[「“]?(下单时间|支付时间)", phrase):
                     record("time_field", date, source, phrase)
             if name == document or name == "有效订单数":
