@@ -63,7 +63,7 @@ STATIC = {route: ((ROOT / "web" / file).read_bytes(), kind)
 APP_BUILD = audit.fingerprint([
     *(body.hex() for body, _ in STATIC.values()),
     *((ROOT / file).read_bytes().hex() for file in (
-        "server.py", "baseline_mapping.py", "operations.py", "contributions.py", "standards.py", "source_manifest.py", "diagnostics.py", "audit_summary.py", "run_comparison.py", "datasets.py", "history_store.py", "baselines.py", "audit.py", "metrics.json", "metric_registry.py", "metric_drafts.py", "definition_checks.py", "report_md.py", "workbook_layout.py", "agent_review.py",
+        "server.py", "baseline_mapping.py", "operations.py", "contributions.py", "standards.py", "source_manifest.py", "diagnostics.py", "audit_summary.py", "run_comparison.py", "datasets.py", "history_store.py", "baselines.py", "audit.py", "metrics.json", "metric_config.py", "metric_registry.py", "metric_drafts.py", "definition_checks.py", "report_md.py", "workbook_layout.py", "agent_review.py",
         "agent_adapters.py", "model_numbers.py", "cloud_profiles.py", "cloud_workbook.py", "evidence.py", "excel_export.py", "reproduction.py", "model.py", "workbook_reader.py", "workbook_profile.py",
     )),
 ])
@@ -71,8 +71,8 @@ LABELS = {key: values[0] for key, values in audit.METRICS.items()}
 
 
 def display_metric(key, spec):
-    return {"key": key, **{field: spec[field] for field in ("label", "precision", "next_check", "rule_fields")},
-            **({"approved_sql": spec["sql"]} if key not in audit.BUILTINS else {})}
+    return {"key": key, **{field: spec[field] for field in ("label", "precision", "next_check", "rule_fields", "grain")},
+            **({"approved_sql": spec["sql"]} if "sql" in spec else {"calculation": spec["calculation"]})}
 
 
 DISPLAY = [display_metric(key, spec) for key, spec in audit.DEFINITIONS.items()]
@@ -80,6 +80,7 @@ DISPLAY = [display_metric(key, spec) for key, spec in audit.DEFINITIONS.items()]
 
 def publish_metric(registry):
     # Keep shared dictionaries in place for modules that imported their references.
+    metric_drafts.upgrade(registry)
     audit.REGISTRY.update(registry)
     definitions = audit.active(registry["metrics"])
     audit.DEFINITIONS.clear()
@@ -472,7 +473,9 @@ def export_manifest(run, kind, selection=None):
         issues = []
     ids = {item.get("field") for item in [*issues, *samples] if item.get("raw") not in (None, "")}
     if excel:
-        ids.update("session_id" if k == "conversion" else "order_id" for k, row in rows
+        frozen = audit.run_definitions(run)
+        ids.update("session_id" if k == "conversion" or frozen[k].get("calculation", {}).get("source") == "sessions"
+                   else "order_id" for k, row in rows
                    if row.get("drilldown", {}).get("items"))
     notes = []
     if kind != "markdown" and any(row.get(field, {}).get("note") for _, row in rows
@@ -539,7 +542,10 @@ class Dashboard(BaseHTTPRequestHandler):
             elif path == "/api/config":
                 providers = agent_adapters.describe()
                 self.send_json({"model": model.configured(), "labels": LABELS, "local_agent": bool(providers),
-                                "metrics": DISPLAY, "fields": audit.FIELDS,
+                                "metrics": DISPLAY, "fields": audit.FIELDS, "examples": audit.REGISTRY.get("examples", {}),
+                                "metric_fields": {name: {"distinct": audit.config.KEYS[name],
+                                    "sum": [k for k, v in audit.SOURCES[role][1].items() if v != "TEXT"]}
+                                    for name, role in audit.config.ROLES.items()},
                                 "agents": providers, "last_path": last_file(self.server.history_path),
                                 "instance_id": instance_id(self.server.history_path)})
             elif path == "/api/metrics":
@@ -598,6 +604,15 @@ class Dashboard(BaseHTTPRequestHandler):
         if (datasets.requires_preview(paths) or payload.get("preview_digest")) and payload.get("preview_digest") != book["file_digest"]:
             raise ValueError("请先预览并确认文件、编码与分隔符。如文件已变化，请重新预览。")
         return book
+
+    def definition_book(self, data):
+        if not isinstance(data, dict):
+            raise ValueError("请先导入工作簿，以便校验指标字段和分母。")
+        book = self.load_input(data)
+        definition_checks.supplement(book, data.get("document", ""), audit.DEFINITIONS)
+        if data.get("version") != input_version(book):
+            raise ValueError("文件或指标配置已变化，请重新导入。")
+        return audit.select_period(book, data["months"]) if "months" in data else book
 
     def process_post(self):
         if not self.local_request():
@@ -688,7 +703,7 @@ class Dashboard(BaseHTTPRequestHandler):
                 self.send_json(frozen)
                 return
             if self.path == "/api/metrics/approve":
-                self.send_json(metric_drafts.approve(payload, publish_metric))
+                self.send_json(metric_drafts.approve(payload, publish_metric, self.definition_book))
                 return
             if self.path == "/api/metrics/change":
                 self.send_json(metric_drafts.change(payload, publish_metric))
@@ -700,15 +715,14 @@ class Dashboard(BaseHTTPRequestHandler):
                 self.send_json(metric_drafts.discard(payload))
                 return
             if self.path == "/api/metrics/preview":
-                workbook = self.load_input(payload)
-                definition_checks.supplement(workbook, payload.get("document", ""), audit.DEFINITIONS)
-                if payload.get("version") != input_version(workbook):
-                    raise ValueError("文件或指标配置已变化，请重新导入。")
-                if "months" in payload:
-                    workbook = audit.select_period(workbook, payload["months"])
+                workbook = self.definition_book(payload)
                 self.send_json(metric_drafts.preview(payload, workbook))
                 return
             if self.path == "/api/metrics/draft":
+                if "definition" in payload:
+                    book = self.definition_book(payload.get("input"))
+                    self.send_json(metric_drafts.definition_draft(payload, book))
+                    return
                 cloud = agent_adapters.cloud_settings(cloud_profiles.resolve(history, payload["cloud"])) if "cloud" in payload else None
                 self.send_json(metric_drafts.draft(payload, cloud))
                 return
