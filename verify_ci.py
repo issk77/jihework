@@ -1604,5 +1604,37 @@ def main():
     print("Generated workbook, cache, SQL, HTTP, AI citations, retries and cloud tests passed.")
 
 
+def verify_calculations():
+    calc = {"type": "ratio", "source": "orders", "filter": "numerator",
+            "numerator": {"type": "distinct", "key": "user_id"},
+            "denominator": {"type": "sum", "field": "商品金额"}}
+    order = lambda key, state, amount: [key, "2026-01-02", None, state, amount, 0, 0, "u1"]
+    book = {"months": ["2026-01"], "sources": {"orders": [
+        order("1", "完成", 5), order("2", "完成", 2), order("3", "取消", 3)]}}
+    rule = {"time_field": "下单时间", "states": ["完成"], "deduplicate": True}
+    spec = {"grain": "月份", "calculation": calc}
+    with closing(audit.make_db(book)) as db:
+        for options in ({}, {"lineage": True}, {"detail": True}):
+            sql = audit.configured_query(spec, rule, book["months"], **options)
+            with audit.guarded_cursor(db, sql) as rows:
+                assert sum(row[-1] for row in rows) == 0.1
+    for change in ({"type": "avg"}, {"sql": "SELECT 1"}, {"denominator": {"type": "ratio"}},
+                   {"numerator": {"type": "sum", "field": "不存在"}},
+                   {"numerator": {"type": "sum", "field": "订单状态"}},
+                   {"numerator": {"type": "distinct", "key": "商品金额"}}):
+        try:
+            audit.config.validate({**calc, **change}, "月份", audit.REGISTRY["sources"])
+        except ValueError:
+            continue
+        raise AssertionError(change)
+    try:
+        audit.config.check_ratio(calc, {"2026-01": None})
+    except ValueError as exc:
+        assert "分母" in str(exc) and "2026-01" in str(exc)
+    else:
+        raise AssertionError("未拒绝零分母")
+
+
 if __name__ == "__main__":
+    verify_calculations()
     main()
